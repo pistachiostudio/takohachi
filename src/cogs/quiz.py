@@ -19,11 +19,11 @@ logger = logging.getLogger(__name__)
 CHANNEL_ID = 762575939623452682
 
 
-def is_auto_post_enabled() -> bool:
-    """毎朝の自動出題をするか。
+def is_production() -> bool:
+    """本番環境か。毎朝の自動出題は本番だけ、/quizpost は本番以外だけで使えるようにする。
 
     PR環境のBotも本番と同じチャンネルを使い、PREFIXも本番と同じなので、
-    Railwayの環境名で本番だけに絞る(PR環境での確認には /quizpost を使う)。
+    Railwayの環境名で見分ける。
     """
     return os.getenv("RAILWAY_ENVIRONMENT_NAME") == "production"
 
@@ -56,7 +56,7 @@ def _void(quiz_date: str) -> bool:
 class Quiz(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        # 朝の投稿後の出題・再挑戦・/quizpost が重なっても、1問だけ投稿するためのロック
+        # 朝の投稿後の出題と再挑戦が重なっても、1問だけ投稿するためのロック
         self._lock = asyncio.Lock()
         # 今日の雑学の (日付, 本文)。同じ話題の出題を避けるために使う。
         self._trivia: tuple[str, str] | None = None
@@ -64,7 +64,7 @@ class Quiz(commands.Cog):
     async def cog_load(self):
         # 再起動前に投稿したクイズのボタンも使えるようにする。
         self.bot.add_dynamic_items(QuizButton)
-        if is_auto_post_enabled():
+        if is_production():
             self.retry_post.start()
 
     async def cog_unload(self):
@@ -86,13 +86,15 @@ class Quiz(commands.Cog):
                         return message
         return None
 
-    async def post_quiz(self, channel: discord.abc.Messageable) -> str:
-        """今日のクイズをまだ投稿していなければ投稿し、結果を説明する文を返す。"""
+    async def post_quiz(self, channel: discord.abc.Messageable, quiz_date: str) -> str:
+        """quiz_date のクイズをまだ投稿していなければ投稿し、結果を説明する文を返す。
+
+        quiz_date は出題日。/quizpost では、何度でも出題できるように後ろに番号が付く。
+        """
         async with self._lock:
-            quiz_date = now_jst().date().isoformat()
             stored, recent = await asyncio.to_thread(_load, quiz_date)
             if stored and stored.message_id:
-                return "今日のクイズは投稿済みです。"
+                return "クイズは投稿済みです。"
 
             if stored:
                 # 前回、問題の保存後に失敗している。実は投稿できていた場合は、記録だけ直す。
@@ -116,11 +118,14 @@ class Quiz(commands.Cog):
                     embed=build_quiz_embed(quiz), view=build_quiz_view(quiz_date)
                 )
             await asyncio.to_thread(_mark_posted, quiz_date, message.id)
-            return "今日のクイズを投稿しました。"
+            return "クイズを投稿しました。"
 
     async def _auto_post(self):
         try:
-            logger.info("Daily quiz: %s", await self.post_quiz(self.bot.get_channel(CHANNEL_ID)))
+            result = await self.post_quiz(
+                self.bot.get_channel(CHANNEL_ID), now_jst().date().isoformat()
+            )
+            logger.info("Daily quiz: %s", result)
         except Exception:
             # ここで捕まえないとretry_postのループが止まり、以降の再挑戦がされなくなる。
             logger.exception("Failed to post daily quiz")
@@ -128,7 +133,7 @@ class Quiz(commands.Cog):
     @commands.Cog.listener()
     async def on_morning_post_finished(self, trivia_text: str | None):
         """朝の投稿(cogs.wt_task)が終わったら、続けてクイズを出す。"""
-        if not is_auto_post_enabled():
+        if not is_production():
             return
         if trivia_text:
             self._trivia = (now_jst().date().isoformat(), trivia_text)
@@ -164,17 +169,6 @@ class Quiz(commands.Cog):
     # --- ここからは管理者のみのコマンド(権限の考え方は cogs.currency と同じ) ---
 
     @app_commands.command(
-        name="quizpost",
-        description="[admin]今日のクイズが未投稿なら、このチャンネルに投稿します。",
-    )
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def quizpost(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        result = await self.post_quiz(interaction.channel)
-        await interaction.followup.send(result, ephemeral=True)
-
-    @app_commands.command(
         name="quizvoid", description="[admin]出題ミスのあったクイズを集計対象外にします。"
     )
     @app_commands.default_permissions(administrator=True)
@@ -197,5 +191,29 @@ class Quiz(commands.Cog):
         await interaction.followup.send(message, ephemeral=True)
 
 
+class QuizTest(commands.Cog):
+    """動作確認用のコマンド。本番では読み込まない。"""
+
+    def __init__(self, quiz: Quiz):
+        self.quiz = quiz
+
+    @app_commands.command(
+        name="quizpost",
+        description="[admin][テスト用]新しいクイズをこのチャンネルに投稿します。何度でも使えます。",
+    )
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def quizpost(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        # 実行ごとに違うIDを付けて別の問題として保存し、前のクイズのボタンや回答と混ざらないようにする。
+        quiz_date = f"{now_jst().date().isoformat()}-{interaction.id}"
+        result = await self.quiz.post_quiz(interaction.channel, quiz_date)
+        await interaction.followup.send(result, ephemeral=True)
+
+
 async def setup(bot: commands.Bot):
-    await bot.add_cog(Quiz(bot), guilds=[discord.Object(id=GUILD_ID)])
+    guild = discord.Object(id=GUILD_ID)
+    quiz = Quiz(bot)
+    await bot.add_cog(quiz, guilds=[guild])
+    if not is_production():
+        await bot.add_cog(QuizTest(quiz), guilds=[guild])

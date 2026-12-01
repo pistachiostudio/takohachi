@@ -58,7 +58,8 @@ def _record_answer(quiz_date: str, user_id: int, choice: int) -> quiz_db.AnswerR
 
 class QuizButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=re.compile(r"quiz:(?P<date>\d{4}-\d{2}-\d{2}):(?P<choice>[0-3])"),
+    # 日付の後ろの番号は、テスト用の /quizpost で出した問題にだけ付く。
+    template=re.compile(r"quiz:(?P<date>\d{4}-\d{2}-\d{2}(?:-\d+)?):(?P<choice>[0-3])"),
 ):
     """クイズの回答ボタン。
 

@@ -6,7 +6,7 @@ import discord
 import pytest
 
 from cogs.quiz import Quiz as QuizCog
-from cogs.quiz import is_auto_post_enabled
+from cogs.quiz import QuizTest, is_production
 from libs import quiz_db
 from libs.quiz import (
     MAX_CHOICE_CHARS,
@@ -157,7 +157,7 @@ def test_result_embed_mentions_voided_quiz():
     assert "集計対象外" in build_result_embed(stored, 1).description
 
 
-def _press(choice, user_id=42):
+def _press(choice, user_id=42, quiz_date=DAY):
     interaction = MagicMock(spec=discord.Interaction)
     interaction.user = MagicMock(id=user_id)
     interaction.response = MagicMock(defer=AsyncMock())
@@ -165,7 +165,7 @@ def _press(choice, user_id=42):
 
     async def scenario():
         # 再起動後と同じく、custom_idだけからボタンを復元して押す
-        custom_id = build_quiz_view(DAY).children[choice].custom_id
+        custom_id = build_quiz_view(quiz_date).children[choice].custom_id
         match = QuizButton.__discord_ui_compiled_template__.fullmatch(custom_id)
         button = await QuizButton.from_custom_id(interaction, MagicMock(), match)
         await button.callback(interaction)
@@ -248,7 +248,7 @@ def _post(*channels, create=None):
     async def scenario():
         cog = _cog()
         return await asyncio.gather(
-            *(cog.post_quiz(channel) for channel in channels), return_exceptions=True
+            *(cog.post_quiz(channel, _today()) for channel in channels), return_exceptions=True
         )
 
     with patch("cogs.quiz.create_quiz", new=create):
@@ -260,7 +260,7 @@ def test_simultaneous_posts_result_in_one_quiz():
 
     results, create = _post(channel, channel)
 
-    assert results == ["今日のクイズを投稿しました。", "今日のクイズは投稿済みです。"]
+    assert results == ["クイズを投稿しました。", "クイズは投稿済みです。"]
     create.assert_awaited_once()
     channel.send.assert_awaited_once()
     with quiz_db.connect() as conn:
@@ -284,7 +284,7 @@ def test_failed_send_reuses_the_saved_quiz():
     channel = FakeChannel()
     results, create = _post(channel)
 
-    assert results == ["今日のクイズを投稿しました。"]
+    assert results == ["クイズを投稿しました。"]
     create.assert_not_awaited()
     channel.send.assert_awaited_once()
 
@@ -308,13 +308,13 @@ def test_already_sent_quiz_is_not_sent_again():
     ("environment", "expected"),
     [("production", True), ("takohachi-pr-294", False), (None, False)],
 )
-def test_auto_post_runs_only_in_production(monkeypatch, environment, expected):
+def test_is_production(monkeypatch, environment, expected):
     if environment is None:
         monkeypatch.delenv("RAILWAY_ENVIRONMENT_NAME", raising=False)
     else:
         monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", environment)
 
-    assert is_auto_post_enabled() is expected
+    assert is_production() is expected
 
 
 def test_morning_post_triggers_quiz_with_todays_trivia(monkeypatch):
@@ -344,16 +344,51 @@ def test_quiz_failure_does_not_escape_the_listener(monkeypatch):
         asyncio.run(scenario())
 
 
-def test_cog_registers_commands_buttons_and_listener(monkeypatch):
-    monkeypatch.delenv("RAILWAY_ENVIRONMENT_NAME", raising=False)
+def test_quizpost_can_be_used_repeatedly_without_mixing_answers():
+    _save(_today())  # その日の通常のクイズが投稿済みでも使える
+    channel = FakeChannel()
+
+    async def scenario():
+        command = QuizTest(_cog())
+        for interaction_id in (1529875810931052584, 1529875810931052585):
+            interaction = MagicMock(id=interaction_id, channel=channel)
+            interaction.response.defer = AsyncMock()
+            interaction.followup.send = AsyncMock()
+            await QuizTest.quizpost.callback(command, interaction)
+            interaction.followup.send.assert_awaited_once_with(
+                "クイズを投稿しました。", ephemeral=True
+            )
+
+    with patch("cogs.quiz.create_quiz", new=AsyncMock(return_value=QUIZ)) as create:
+        asyncio.run(scenario())
+
+    assert create.await_count == channel.send.await_count == 2
+    ids = [f"{_today()}-{i}" for i in (1529875810931052584, 1529875810931052585)]
+    # 同じ人が両方に答えられ、それぞれ別の回答として記録される
+    assert "正解です" in _press(1, quiz_date=ids[0]).kwargs["embed"].title
+    assert "不正解" in _press(0, quiz_date=ids[1]).kwargs["embed"].title
+    assert _press(0, quiz_date=ids[0]).args == ("本日のクイズにはもう回答済みです",)
+    with quiz_db.connect() as conn:
+        assert quiz_db.get_stats(conn, 42) == (1, 2)
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        ("production", {"quizstats", "quizvoid"}),
+        ("takohachi-pr-294", {"quizstats", "quizvoid", "quizpost"}),
+    ],
+)
+def test_cog_registers_commands_buttons_and_listener(monkeypatch, environment, expected):
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", environment)
 
     async def scenario():
         bot = discord.ext.commands.Bot(command_prefix="!", intents=discord.Intents.default())
         await bot.load_extension("cogs.quiz")
         commands = bot.tree.get_commands(guild=discord.Object(id=1))
-        assert {c.name for c in commands} == {"quizstats", "quizpost", "quizvoid"}
+        assert {c.name for c in commands} == expected
         assert "on_morning_post_finished" in bot.extra_events
-        assert not bot.get_cog("Quiz").retry_post.is_running()
+        assert bot.get_cog("Quiz").retry_post.is_running() is (environment == "production")
         await bot.unload_extension("cogs.quiz")
         await bot.close()
 
