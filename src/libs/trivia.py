@@ -92,9 +92,15 @@ CHECK_QUESTIONS = {
 }
 
 
-async def generate_trivia() -> tuple[str, str]:
+async def generate_trivia(quiz: str | None = None) -> tuple[str, str]:
     """Gemini APIで雑学を1つ生成する。(本文, 実際に使ったモデル名) を返す。"""
-    return await gemini.generate(TRIVIA_PROMPT.format(category=random.choice(TRIVIA_CATEGORIES)))
+    prompt = TRIVIA_PROMPT.format(category=random.choice(TRIVIA_CATEGORIES))
+    if quiz:
+        prompt += (
+            "\n- このあと次のクイズを出題するので、同じ話題は避け、"
+            f"答えの手がかりになることも書かないこと。クイズにも触れないこと:\n{quiz}"
+        )
+    return await gemini.generate(prompt)
 
 
 async def check_trivia(trivia: str) -> dict[str, float]:
@@ -111,8 +117,10 @@ async def check_trivia(trivia: str) -> dict[str, float]:
     return probabilities
 
 
-async def get_trivia() -> Trivia:
+async def get_trivia(quiz: str | None = None) -> Trivia:
     """雑学を返す。取得できなかった場合はフォールバック文言を返す。
+
+    quiz は、続けて出題するクイズの問題と正解。雑学で答えが分からないようにするために使う。
 
     検証(Gemini Decision)の呼び出しに失敗した場合は、朝の投稿を止めないため
     検証をスキップして生成結果をそのまま返す。
@@ -123,7 +131,7 @@ async def get_trivia() -> Trivia:
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            text, model = await generate_trivia()
+            text, model = await generate_trivia(quiz)
         except Exception:
             logger.exception("Failed to generate trivia (attempt %d)", attempt)
             continue

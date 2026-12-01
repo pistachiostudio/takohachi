@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from libs import gemini, quiz
+from libs import fact_check, gemini, quiz
 
 
 def _draft_json(**overrides):
@@ -13,6 +13,7 @@ def _draft_json(**overrides):
         "correct_answer": "富士山",
         "wrong_answers": ["北岳", "奥穂高岳", "槍ヶ岳"],
         "explanation": "富士山の標高は3,776mです。",
+        "search_terms": ["富士山", "日本の山一覧"],
     }
     return json.dumps(data | overrides, ensure_ascii=False)
 
@@ -52,6 +53,8 @@ class FakeApi:
             others = [k for k, v in options.items() if v != "富士山"]
             probabilities = dict.fromkeys(options, 0.0)
             probabilities[others[0]] = self.other_answer
+            correct = next(k for k, v in options.items() if v == "富士山")
+            probabilities[correct] = 1 - self.other_answer
             return {"answers": {"answer": {"probabilities": probabilities}}}
         answers = {q: {"noul": self.nouls.get(q, 0.01)} for q in quiz.CHECK_QUESTIONS}
         return {"answers": answers}
@@ -62,9 +65,20 @@ def _keys(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
 
 
-def _run(api, *args):
-    with patch("libs.http_client.HTTPClient.post", new=AsyncMock(side_effect=api.post)):
-        return asyncio.run(quiz.create_quiz(*args))
+@pytest.fixture(autouse=True)
+def find_unsupported():
+    # Wikipediaとの照らし合わせ(tests/test_fact_check.py で確認)は、既定では合格にする
+    with patch("libs.fact_check.find_unsupported", new=AsyncMock(return_value=[])) as mock:
+        yield mock
+
+
+def _run(api, *args, genre=None, **kwargs):
+    genres = [genre] if genre else quiz.GENRES
+    with (
+        patch("libs.http_client.HTTPClient.post", new=AsyncMock(side_effect=api.post)),
+        patch("libs.quiz.GENRES", genres),
+    ):
+        return asyncio.run(quiz.create_quiz(*args, **kwargs))
 
 
 def test_parse_keeps_track_of_the_answer_after_shuffle():
@@ -86,6 +100,8 @@ def test_parse_keeps_track_of_the_answer_after_shuffle():
         _draft_json(wrong_answers=["北岳", 3, "槍ヶ岳"]),
         _draft_json(wrong_answers="北岳"),
         _draft_json(question=" "),
+        _draft_json(search_terms=None),
+        _draft_json(search_terms=[""]),
         _draft_json(explanation="あ" * (quiz.MAX_EXPLANATION_CHARS + 1)),
     ],
 )
@@ -137,7 +153,7 @@ def test_rejects_when_solver_is_confident_in_another_answer():
 
 def test_hard_quiz_is_kept_when_solver_is_only_unsure():
     # 判定モデルが解けないだけで落とすと、難問が出なくなってしまう
-    assert _run(FakeApi(other_answer=0.5)) is not None
+    assert _run(FakeApi(other_answer=0.5), genre="地理") is not None
 
 
 def test_unverified_quiz_is_never_used():
@@ -154,6 +170,54 @@ def test_parse_accepts_json_in_code_block():
     assert draft.choices[draft.correct] == "富士山"
 
 
+def test_facts_are_checked_against_wikipedia(find_unsupported):
+    result = _run(FakeApi(), genre="地理")
+
+    find_unsupported.assert_awaited_once_with(
+        result.question,
+        result.choices,
+        result.correct,
+        result.explanation,
+        ["富士山", "日本の山一覧"],
+    )
+
+
+def test_quiz_contradicting_wikipedia_is_rejected(find_unsupported):
+    find_unsupported.return_value = ["unsupported_claim_1"]
+
+    assert _run(FakeApi(), genre="地理") is None
+    assert find_unsupported.await_count == quiz.MAX_ATTEMPTS
+
+
+def test_wikipedia_outage_stops_without_using_the_quiz(find_unsupported):
+    find_unsupported.side_effect = fact_check.SourceUnavailableError("down")
+
+    assert _run(FakeApi(), genre="地理") is None
+    find_unsupported.assert_awaited_once()
+
+
+def test_wikipedia_is_not_accessed_for_already_rejected_quiz(find_unsupported):
+    assert _run(FakeApi(is_wrong=0.9), genre="地理") is None
+    find_unsupported.assert_not_awaited()
+
+
+@pytest.mark.parametrize("genre", sorted(quiz.UNSOURCED_GENRES))
+def test_calculation_quiz_must_be_solved_instead(find_unsupported, genre):
+    assert genre in quiz.GENRES
+    assert _run(FakeApi(other_answer=0.1), genre=genre) is not None
+    # ほかのジャンルなら許す程度の迷いでも、計算や推理の問題では使わない
+    assert _run(FakeApi(other_answer=0.5), genre=genre) is None
+    find_unsupported.assert_not_awaited()
+
+
+def test_only_the_given_models_are_used():
+    api = FakeApi(outputs=["壊れたJSON"] * 6)
+
+    assert _run(api, models=gemini.PREFERRED_MODELS) is None
+    assert len(api.generated) == quiz.MAX_ATTEMPTS * 2
+    assert not any("flash-lite" in url for url, _ in api.generated)
+
+
 def test_returns_none_without_key(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY")
     api = FakeApi()
@@ -162,14 +226,13 @@ def test_returns_none_without_key(monkeypatch):
     assert api.generated == []
 
 
-def test_prompt_avoids_todays_trivia_recent_questions_and_genres():
+def test_prompt_avoids_recent_questions_and_genres():
     recent = [(genre, f"過去問{i}") for i, genre in enumerate(quiz.GENRES[:10])]
     api = FakeApi()
 
-    result = _run(api, recent, "タコの心臓は{3つ}ある。")
+    result = _run(api, recent)
 
     prompt = api.generated[0][1]["contents"][0]["parts"][0]["text"]
-    assert "タコの心臓は{3つ}ある。" in prompt
     assert "過去問0" in prompt and "過去問9" in prompt
     assert result.genre not in quiz.GENRES[:10]
 

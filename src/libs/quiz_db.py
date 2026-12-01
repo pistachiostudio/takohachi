@@ -47,7 +47,9 @@ select
     q.voided
 from quizzes q
 left join quiz_answers a on a.quiz_date = q.quiz_date
-group by q.quiz_date;
+group by q.quiz_date
+-- 作っただけで投稿しなかった問題は除く。投稿の記録に失敗しても、回答があれば投稿済みと分かる。
+having q.message_id is not null or count(a.user_id) > 0;
 """
 
 

@@ -2,7 +2,7 @@
 
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from libs.http_client import HTTPClient
 
@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 # 実績のある3.8-flashと、軽量で別のGPU枠のため影響を受けにくい3.5-flash-liteへ順に落とす。
 # gemini-2.5-flash は2026年12月1日に廃止(3.5-flash-liteへ自動転送)されるため外した。
 GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+# 急がない処理で先に使う、軽量モデル(flash-lite)を除いたモデル
+PREFERRED_MODELS = GEMINI_MODELS[:-1]
 
 
 async def generate[T](
@@ -26,17 +28,19 @@ async def generate[T](
     *,
     json_schema: dict | None = None,
     timeout: float = 120,
+    models: Sequence[str] | None = None,
 ) -> tuple[T, str]:
     """Geminiで生成し、(parseの結果, 実際に使ったモデル名) を返す。
 
-    GEMINI_MODELS の先頭から順に1回ずつ試す。parse が例外を出した場合(出力の形式が
+    models(省略時は GEMINI_MODELS)の先頭から順に1回ずつ試す。parse が例外を出した場合(出力の形式が
     おかしい場合)も、そのモデルの失敗として次のモデルを試す。
     retry_transient(libs.http_client)はこのパスには適用していない。同じモデルへの
     多重リトライは、失敗のたびに次のモデルへ切り替えるこの仕組みと二重にかかると、
     短時間に大量のリクエストが飛んでクォータを消費してしまうため(過去に実際に発生した。
     詳細は GEMINI_MODELS の説明を参照)。
     """
-    if not GEMINI_MODELS:
+    models = GEMINI_MODELS if models is None else models
+    if not models:
         raise ValueError("GEMINI_MODELS が空です")
 
     body: dict = {"contents": [{"parts": [{"text": prompt}]}]}
@@ -47,7 +51,7 @@ async def generate[T](
         }
 
     last_error: Exception | None = None
-    for model in GEMINI_MODELS:
+    for model in models:
         try:
             return parse(await _generate_with_model(model, body, timeout)), model
         except Exception as e:

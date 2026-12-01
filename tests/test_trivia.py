@@ -233,6 +233,16 @@ def test_prompt_uses_randomly_chosen_category():
     assert "{category}" not in sent
 
 
+def test_prompt_avoids_the_quiz_topic():
+    post = AsyncMock(side_effect=[_gemini("雑学"), _noul()])
+    with patch("libs.http_client.HTTPClient.post", new=post):
+        asyncio.run(trivia.get_trivia("一番高い山は{どれ}？(正解: 富士山)"))
+
+    sent = post.await_args_list[0].kwargs["json"]["contents"][0]["parts"][0]["text"]
+    assert "一番高い山は{どれ}？(正解: 富士山)" in sent
+    assert "同じ話題は避け" in sent
+
+
 def test_every_category_fills_the_prompt():
     for category in trivia.TRIVIA_CATEGORIES:
         assert f"「{category}」" in trivia.TRIVIA_PROMPT.format(category=category)

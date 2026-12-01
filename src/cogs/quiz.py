@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from collections.abc import Sequence
 from datetime import date, timedelta
 
 import discord
@@ -8,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from libs import quiz_db
+from libs.gemini import PREFERRED_MODELS
 from libs.quiz import Quiz as QuizData
 from libs.quiz import create_quiz
 from libs.utils import now_jst
@@ -15,8 +17,6 @@ from settings import GUILD_ID
 from views.quiz import QuizButton, build_quiz_embed, build_quiz_view, custom_id_prefix
 
 logger = logging.getLogger(__name__)
-
-CHANNEL_ID = 762575939623452682
 
 
 def is_production() -> bool:
@@ -56,19 +56,17 @@ def _void(quiz_date: str) -> bool:
 class Quiz(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        # 朝の投稿後の出題と再挑戦が重なっても、1問だけ投稿するためのロック
+        # クイズを1問ずつ順番に作るためのロック(似た問題を避けるため、直前の問題も参照する)
         self._lock = asyncio.Lock()
-        # 今日の雑学の (日付, 本文)。同じ話題の出題を避けるために使う。
-        self._trivia: tuple[str, str] | None = None
 
     async def cog_load(self):
         # 再起動前に投稿したクイズのボタンも使えるようにする。
         self.bot.add_dynamic_items(QuizButton)
         if is_production():
-            self.retry_post.start()
+            self.prepare_daily_quiz.start()
 
     async def cog_unload(self):
-        self.retry_post.cancel()
+        self.prepare_daily_quiz.cancel()
         self.bot.remove_dynamic_items(QuizButton)
 
     async def _find_posted(
@@ -86,69 +84,84 @@ class Quiz(commands.Cog):
                         return message
         return None
 
-    async def post_quiz(self, channel: discord.abc.Messageable, quiz_date: str) -> str:
-        """quiz_date のクイズをまだ投稿していなければ投稿し、結果を説明する文を返す。
+    async def prepare_quiz(
+        self, quiz_date: str, *, models: Sequence[str] | None = None, timeout: float = 60
+    ) -> QuizData | None:
+        """quiz_date のクイズを作って保存する(投稿はしない)。用意できなければNoneを返す。
 
+        すでに保存されていれば、新しく作らずにそれを返す。
         quiz_date は出題日。/quizpost では、何度でも出題できるように後ろに番号が付く。
+        models と timeout は create_quiz を参照。
         """
         async with self._lock:
             stored, recent = await asyncio.to_thread(_load, quiz_date)
-            if stored and stored.message_id:
-                return "クイズは投稿済みです。"
-
             if stored:
-                # 前回、問題の保存後に失敗している。実は投稿できていた場合は、記録だけ直す。
-                quiz = stored.quiz
-                message = await self._find_posted(channel, quiz_date)
-            else:
-                trivia = None
-                if self._trivia and self._trivia[0] == quiz_date:
-                    trivia = self._trivia[1]
-                quiz = await create_quiz(recent, trivia)
-                if quiz is None:
-                    return (
-                        ":warning: クイズを用意できませんでした。詳しくはログを確認してください。"
-                    )
-                # ボタンがすぐ押されても答え合わせできるように、投稿より先に保存する。
+                return stored.quiz
+            quiz = await create_quiz(recent, models=models, timeout=timeout)
+            if quiz is not None:
                 await asyncio.to_thread(_save, quiz_date, quiz)
-                message = None
+            return quiz
 
-            if message is None:
-                message = await channel.send(
-                    embed=build_quiz_embed(quiz), view=build_quiz_view(quiz_date)
-                )
-            await asyncio.to_thread(_mark_posted, quiz_date, message.id)
-            return "クイズを投稿しました。"
+    async def send_quiz(
+        self, channel: discord.abc.Messageable, quiz_date: str, quiz: QuizData
+    ) -> None:
+        """prepare_quiz で用意したクイズを投稿し、投稿済みとして記録する。"""
+        message = await channel.send(
+            embed=build_quiz_embed(quiz), view=build_quiz_view(quiz_date)
+        )
+        await asyncio.to_thread(_mark_posted, quiz_date, message.id)
 
-    async def _auto_post(self):
-        try:
-            result = await self.post_quiz(
-                self.bot.get_channel(CHANNEL_ID), now_jst().date().isoformat()
-            )
-            logger.info("Daily quiz: %s", result)
-        except Exception:
-            # ここで捕まえないとretry_postのループが止まり、以降の再挑戦がされなくなる。
-            logger.exception("Failed to post daily quiz")
+    async def get_daily_quiz(
+        self, channel: discord.abc.Messageable, quiz_date: str
+    ) -> QuizData | None:
+        """朝の投稿(cogs.wt_task)に続けて出すクイズを返す。出せるものがなければNoneを返す。
 
-    @commands.Cog.listener()
-    async def on_morning_post_finished(self, trivia_text: str | None):
-        """朝の投稿(cogs.wt_task)が終わったら、続けてクイズを出す。"""
+        朝の投稿を止めたり遅らせたりしないよう、ここではクイズを作らず、例外も出さない。
+        """
         if not is_production():
-            return
-        if trivia_text:
-            self._trivia = (now_jst().date().isoformat(), trivia_text)
-        await self._auto_post()
+            return None
+        try:
+            stored, _ = await asyncio.to_thread(_load, quiz_date)
+            if stored is None:
+                logger.warning("Daily quiz is not ready; skipping today's quiz")
+                return None
+            # 投稿前に /quizvoid で対象外にした問題も出さない。
+            if stored.message_id or stored.voided:
+                return None
+            # 投稿の直後に落ちて記録できていない場合は、もう一度投稿せずに記録だけ直す。
+            message = await self._find_posted(channel, quiz_date)
+            if message is not None:
+                await asyncio.to_thread(_mark_posted, quiz_date, message.id)
+                return None
+            return stored.quiz
+        except Exception:
+            logger.exception("Failed to get daily quiz")
+            return None
 
-    @tasks.loop(seconds=600.0)
-    async def retry_post(self):
-        """朝の投稿に続けて出せなかった場合に、7時台のうちは10分ごとに再挑戦する。"""
+    @tasks.loop(hours=1)
+    async def prepare_daily_quiz(self):
+        """次に出すクイズを前もって作っておく。できていなければ1時間ごとに再挑戦する。
+
+        8時以降は翌日分、0〜5時台は当日分を作る。6〜7時台は朝の投稿と重ならないように作らない。
+        時間に余裕があるので、日中は軽量モデルを使わず、1モデルあたりの待ち時間も長くする。
+        日付が変わっても用意できていなければ、軽量モデルも使う。
+        """
         now = now_jst()
-        # 7:00〜7:09は朝の投稿を待つ。先にクイズが出ないようにするため。
-        if now.hour == 7 and now.minute >= 10:
-            await self._auto_post()
+        if now.hour in (6, 7):
+            return
+        is_today = now.hour < 6
+        quiz_date = (now.date() + timedelta(days=0 if is_today else 1)).isoformat()
+        try:
+            quiz = await self.prepare_quiz(
+                quiz_date, models=None if is_today else PREFERRED_MODELS, timeout=180
+            )
+            logger.info("Daily quiz (%s): %s", quiz_date, "ready" if quiz else "not ready")
+        except Exception:
+            # ここで捕まえないとループが止まり、以降の再挑戦がされなくなる。
+            logger.exception("Failed to prepare daily quiz")
 
-    @retry_post.before_loop
-    async def before_retry_post(self):
+    @prepare_daily_quiz.before_loop
+    async def before_prepare_daily_quiz(self):
         await self.bot.wait_until_ready()
 
     @app_commands.command(name="quizstats", description="自分のクイズの正答率を表示します。")
@@ -207,7 +220,12 @@ class QuizTest(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         # 実行ごとに違うIDを付けて別の問題として保存し、前のクイズのボタンや回答と混ざらないようにする。
         quiz_date = f"{now_jst().date().isoformat()}-{interaction.id}"
-        result = await self.quiz.post_quiz(interaction.channel, quiz_date)
+        quiz = await self.quiz.prepare_quiz(quiz_date)
+        if quiz is None:
+            result = ":warning: クイズを用意できませんでした。詳しくはログを確認してください。"
+        else:
+            await self.quiz.send_quiz(interaction.channel, quiz_date, quiz)
+            result = "クイズを投稿しました。"
         await interaction.followup.send(result, ephemeral=True)
 
 

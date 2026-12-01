@@ -55,15 +55,19 @@ class WTTasks(commands.Cog):
         if not (today.hour == 7 and today.minute <= 9):
             return
 
-        trivia_text = None
+        channel = self.bot.get_channel(CHANNEL_ID)
+        # クイズ(cogs.quiz)は前もって作ってある。朝の投稿のあとすぐに出せるよう、先に読み込んでおく。
+        quiz_date = today.date().isoformat()
+        quiz_cog = self.bot.get_cog("Quiz")
+        quiz = await quiz_cog.get_daily_quiz(channel, quiz_date) if quiz_cog else None
+
         try:
             what_today = await asyncio.to_thread(get_what_today, today.month, today.day)
             weathers = [await asyncio.to_thread(get_weather, code) for code in WEATHER_CITY_CODES]
-            # Geminiで雑学を生成し、Gemini Decisionで検証して取得
-            trivia = await get_trivia()
-            trivia_section = format_trivia_section(trivia)
-            # 生成できなかった場合(フォールバック文言)は、クイズに渡す雑学はなし。
-            trivia_text = trivia.text if trivia.model else None
+            # Geminiで雑学を生成し、Gemini Decisionで検証して取得。
+            # 雑学でクイズの答えが分からないように、クイズの問題と正解も渡す。
+            quiz_text = f"{quiz.question}(正解: {quiz.choices[quiz.correct]})" if quiz else None
+            trivia_section = format_trivia_section(await get_trivia(quiz_text))
 
             embed = discord.Embed(
                 color=discord.Color(0x00FF00),
@@ -75,16 +79,20 @@ class WTTasks(commands.Cog):
                     f"### ⛅ 今日の天気\n" + "\n".join(weathers)
                 ),
             )
-            await self.bot.get_channel(CHANNEL_ID).send(embed=embed)
+            await channel.send(embed=embed)
         except Exception:
             # discord.HTTPExceptionなどtasks.loopの自動リトライ対象外の例外が
             # ここで発生するとループ自体が停止し、二度と朝の投稿が行われなく
             # なるため、ここで捕まえて次回ループを継続させる。
             logger.exception("Failed to post morning summary")
 
-        # 朝の投稿のあとにクイズ(cogs.quiz)を出す。朝の投稿に失敗した日もクイズは出す。
-        # 別のイベントとして動かすので、クイズの失敗は朝の投稿に影響しない。
-        self.bot.dispatch("morning_post_finished", trivia_text)
+        # 必ず朝の投稿の送信が終わってから、間に別の処理をはさまずにクイズを送る。
+        # 朝の投稿に失敗した日もクイズは出す。
+        if quiz is not None:
+            try:
+                await quiz_cog.send_quiz(channel, quiz_date, quiz)
+            except Exception:
+                logger.exception("Failed to post daily quiz")
 
     # デプロイ後Botが完全に起動してからタスクを回す
     @printer.before_loop

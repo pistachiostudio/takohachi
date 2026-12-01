@@ -1,27 +1,33 @@
-"""毎朝の4択クイズを、Geminiで生成しGemini Decision(判定モデル)で検証して返すモジュール。"""
+"""毎朝の4択クイズを、Geminiで生成し、Gemini DecisionとWikipediaで検証して返すモジュール。"""
 
 import json
 import logging
 import random
+from collections.abc import Sequence
 from typing import NamedTuple
 
-from libs import gemini, gemini_decision
+from libs import fact_check, gemini, gemini_decision
 
 logger = logging.getLogger(__name__)
 
 # 検証に通らなかった場合に問題を作り直す最大回数(初回を含む)
 MAX_ATTEMPTS = 3
 # noulの確率(yesである確率)がこの値以上なら「問題あり」として却下する。
-REJECT_THRESHOLD = 0.5
+REJECT_THRESHOLD = 0.3
 # 正解を伏せて判定モデルに解かせ、別の選択肢をこの確率以上で選んだら却下する。
 # 「正解を当てられたか」で判定すると、難しい問題ばかり落ちてしまうため、
 # 自信を持って別の答えを選んだ場合だけを、出題ミスの疑いとして扱う。
 DISAGREE_THRESHOLD = 0.7
+# 計算や推理で答えを出すため、記事では確認できないジャンル。代わりに、正解を伏せて解かせ、
+# 判定モデルがこの確率以上で正解を選んだ問題だけを使う。
+UNSOURCED_GENRES = {"数学", "論理パズル"}
+SOLVE_THRESHOLD = 0.7
 
 # Discordの埋め込み(説明文は4,096文字まで)に余裕を持って収まる長さ
 MAX_QUESTION_CHARS = 500
 MAX_CHOICE_CHARS = 150
 MAX_EXPLANATION_CHARS = 1000
+MAX_SEARCH_TERMS = 4
 
 GENRES = [
     "日本史", "世界史", "地理", "物理", "化学", "生物", "宇宙", "数学", "論理パズル",
@@ -68,6 +74,10 @@ QUIZ_PROMPT = (
     "書くこと。少しでも不確かな情報は書かないこと。\n"
     "- 路線・地域・時期などの条件によって変わる数字は、条件ごとに分けて書き、"
     "違う条件の数字をまとめて書かないこと。\n"
+    "- 計算や推理の問題を除き、問題文・正解・解説のすべての文は、日本語版Wikipediaの記事で"
+    "確認できる事実だけにすること。\n"
+    "- search_terms には、問題文・正解・解説の事実が書かれている日本語版Wikipediaの記事名を"
+    "1〜4個書くこと。\n"
     "- 指定された形のJSONだけを出力すること。\n"
     "{avoid}"
 )
@@ -85,8 +95,21 @@ QUIZ_SCHEMA = {
             "description": "間違いの選択肢(3つ)",
         },
         "explanation": {"type": "string", "description": "正解の解説"},
+        "search_terms": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 4,
+            "description": "事実を確認できる日本語版Wikipediaの記事名",
+        },
     },
-    "required": ["question", "correct_answer", "wrong_answers", "explanation"],
+    "required": [
+        "question",
+        "correct_answer",
+        "wrong_answers",
+        "explanation",
+        "search_terms",
+    ],
     "additionalProperties": False,
 }
 
@@ -141,6 +164,7 @@ class _Draft(NamedTuple):
     choices: list[str]
     correct: int
     explanation: str
+    search_terms: list[str]
 
 
 def _text(value: object, name: str, max_chars: int) -> str:
@@ -159,7 +183,9 @@ def parse_quiz(text: str) -> _Draft:
     """
     # JSONを指定していても、コードブロック(```json … ```)で囲まれて返ってきた場合に備える。
     data = json.loads(text.strip().removeprefix("```json").strip("`\n "))
-    if not isinstance(data, dict) or not isinstance(data.get("wrong_answers"), list):
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(key), list) for key in ("wrong_answers", "search_terms")
+    ):
         raise ValueError("クイズのJSONの形が正しくありません")
 
     answer = _text(data.get("correct_answer"), "correct_answer", MAX_CHOICE_CHARS)
@@ -176,17 +202,15 @@ def parse_quiz(text: str) -> _Draft:
         choices=choices,
         correct=choices.index(answer),
         explanation=_text(data.get("explanation"), "explanation", MAX_EXPLANATION_CHARS),
+        search_terms=[
+            _text(term, "search_terms", MAX_CHOICE_CHARS)
+            for term in data["search_terms"][:MAX_SEARCH_TERMS]
+        ],
     )
 
 
-def build_prompt(
-    genre: str, difficulty: int, recent_questions: list[str], trivia: str | None
-) -> str:
+def build_prompt(genre: str, difficulty: int, recent_questions: list[str]) -> str:
     avoid = ""
-    if trivia:
-        avoid += (
-            f"- 次の文章は今日すでに紹介した雑学なので、同じ話題は出題しないこと:\n{trivia}\n"
-        )
     if recent_questions:
         listed = "\n".join(f"  - {q}" for q in recent_questions)
         avoid += f"- 次の過去の問題と同じ、または似た問題は出さないこと:\n{listed}\n"
@@ -195,8 +219,11 @@ def build_prompt(
     )
 
 
-async def find_problems(draft: _Draft) -> list[str]:
-    """Gemini Decisionでクイズを検証し、見つかった問題点のIDを返す(なければ空リスト)。"""
+async def find_problems(draft: _Draft, genre: str) -> list[str]:
+    """クイズを検証し、見つかった問題点のIDを返す(なければ空リスト)。
+
+    判定モデルだけの確認に通ったら、Wikipediaの記事とも照らし合わせる(fact_check)。
+    """
     answer = draft.choices[draft.correct]
     options = {str(i): choice for i, choice in enumerate(draft.choices, 1)}
     listed = "\n".join(f"{number}. {choice}" for number, choice in options.items())
@@ -233,7 +260,14 @@ async def find_problems(draft: _Draft) -> list[str]:
     problems = [q for q, p in probabilities.items() if p >= REJECT_THRESHOLD]
     if disagreement >= DISAGREE_THRESHOLD:
         problems.append("disagreement")
-    return problems
+    if problems:
+        return problems
+
+    if genre in UNSOURCED_GENRES:
+        return [] if solved_probabilities[correct_key] >= SOLVE_THRESHOLD else ["not_solved"]
+    return await fact_check.find_unsupported(
+        draft.question, draft.choices, draft.correct, draft.explanation, draft.search_terms
+    )
 
 
 async def log_rated_difficulty(draft: _Draft, difficulty: int) -> None:
@@ -262,12 +296,16 @@ async def log_rated_difficulty(draft: _Draft, difficulty: int) -> None:
 
 
 async def create_quiz(
-    recent: list[tuple[str, str]] | None = None, trivia: str | None = None
+    recent: list[tuple[str, str]] | None = None,
+    *,
+    models: Sequence[str] | None = None,
+    timeout: float = 60,
 ) -> Quiz | None:
     """検証に通ったクイズを返す。用意できなければNoneを返す。
 
     雑学と違って成績に影響するため、検証できなかった問題は出さない。
     recent は最近の (ジャンル, 問題文) を新しい順に並べたもの。似た出題を避けるために使う。
+    models と timeout は、問題の生成に使うモデルと、1モデルあたりの待ち時間(秒)。
     """
     if not gemini_decision.is_configured():
         logger.error("GEMINI_API_KEY is not set")
@@ -284,19 +322,32 @@ async def create_quiz(
         genre = random.choice([g for g in GENRES if g not in recent_genres])
         try:
             draft, model = await gemini.generate(
-                build_prompt(genre, difficulty, recent_questions, trivia),
+                build_prompt(genre, difficulty, recent_questions),
                 parse_quiz,
                 json_schema=QUIZ_SCHEMA,
-                timeout=60,
+                timeout=timeout,
+                models=models,
             )
-            problems = await find_problems(draft)
+            problems = await find_problems(draft, genre)
+        except fact_check.SourceUnavailableError:
+            # 続けてアクセスするとWikipediaに負担をかけるため、今回はここでやめる。
+            logger.exception("Wikipedia is unavailable; giving up for now")
+            return None
         except Exception:
             logger.exception("Failed to generate or verify quiz (attempt %d)", attempt)
             continue
 
         if not problems:
             await log_rated_difficulty(draft, difficulty)
-            return Quiz(genre, difficulty, *draft, model)
+            return Quiz(
+                genre,
+                difficulty,
+                draft.question,
+                draft.choices,
+                draft.correct,
+                draft.explanation,
+                model,
+            )
         logger.warning("Quiz rejected (attempt %d): %s", attempt, ", ".join(problems))
 
     return None
