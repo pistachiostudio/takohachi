@@ -1,0 +1,367 @@
+import asyncio
+import json
+import random
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from tenacity import wait_none
+
+from libs import fact_check, gemini, gemini_decision, quiz
+from libs.http_client import APIError
+
+
+def _draft_json(**overrides):
+    data = {
+        "question": "日本で一番高い山は？",
+        "correct_answer": "富士山",
+        "wrong_answers": ["北岳", "奥穂高岳", "槍ヶ岳"],
+        "explanation": "富士山の標高は3,776mです。",
+        "search_terms": ["富士山", "日本の山一覧"],
+        "correct_article": "富士山",
+        "wrong_articles": ["北岳", "奥穂高岳", "槍ヶ岳"],
+    }
+    return json.dumps(data | overrides, ensure_ascii=False)
+
+
+def _gemini(text=None):
+    text = _draft_json() if text is None else text
+    return {"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]}
+
+
+class FakeApi:
+    """GeminiとGemini Decisionの応答をまとめて返す。"""
+
+    def __init__(
+        self, outputs=None, other_answer=0.0, decision_error=None, score_error=None, **nouls
+    ):
+        self.outputs = list(outputs or [])
+        self.other_answer = other_answer
+        self.decision_error = decision_error
+        self.score_error = score_error
+        self.nouls = nouls
+        self.generated = []
+        self.decisions = []
+
+    async def post(self, url, json=None, **kwargs):
+        if url.endswith(":generateContent"):
+            self.generated.append((url, json))
+            return _gemini(self.outputs.pop(0) if self.outputs else None)
+        if self.decision_error:
+            raise self.decision_error
+        self.decisions.append(json)
+        if "difficulty" in json["questions"]:
+            if self.score_error:
+                raise self.score_error
+            return {"answers": {"difficulty": {"score": 4.2}}}
+        if "answer" in json["questions"]:
+            options = json["questions"]["answer"]["criteria"]
+            others = [k for k, v in options.items() if v != "富士山"]
+            probabilities = dict.fromkeys(options, 0.0)
+            probabilities[others[0]] = self.other_answer
+            correct = next(k for k, v in options.items() if v == "富士山")
+            probabilities[correct] = 1 - self.other_answer
+            return {"answers": {"answer": {"probabilities": probabilities}}}
+        answers = {q: {"noul": self.nouls.get(q, 0.01)} for q in quiz.CHECK_QUESTIONS}
+        return {"answers": answers}
+
+
+@pytest.fixture(autouse=True)
+def _keys(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+
+
+@pytest.fixture(autouse=True)
+def check_facts():
+    # Wikipediaとの照らし合わせ(tests/test_fact_check.py で確認)は、既定では合格にする
+    async def check(question, choices, correct, explanation, search_terms, choice_articles):
+        return fact_check.FactCheck([], explanation)
+
+    with patch("libs.fact_check.check", new=AsyncMock(side_effect=check)) as mock:
+        yield mock
+
+
+def _run(api, *args, genre=None, **kwargs):
+    choose = quiz.choose_genre if genre is None else lambda *_: genre
+    with (
+        patch("libs.http_client.HTTPClient.post", new=AsyncMock(side_effect=api.post)),
+        patch("libs.quiz.choose_genre", new=choose),
+    ):
+        return asyncio.run(quiz.create_quiz(*args, **kwargs))
+
+
+def test_parse_keeps_track_of_the_answer_after_shuffle():
+    positions = set()
+    for _ in range(200):
+        draft = quiz.parse_quiz(_draft_json())
+        assert draft.choices[draft.correct] == "富士山"
+        positions.add(draft.correct)
+    assert positions == {0, 1, 2, 3}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "JSONではない",
+        "[]",
+        _draft_json(wrong_answers=["北岳", "槍ヶ岳"]),
+        _draft_json(wrong_answers=["北岳", "富士山 ", "槍ヶ岳"]),
+        _draft_json(wrong_answers=["北岳", 3, "槍ヶ岳"]),
+        _draft_json(wrong_answers="北岳"),
+        _draft_json(question=" "),
+        _draft_json(search_terms=None),
+        _draft_json(search_terms=[""]),
+        _draft_json(correct_article=None),
+        _draft_json(wrong_articles=["北岳", "槍ヶ岳"]),
+        _draft_json(wrong_articles=["北岳", "", "槍ヶ岳"]),
+        _draft_json(explanation="あ" * (quiz.MAX_EXPLANATION_CHARS + 1)),
+    ],
+)
+def test_parse_rejects_malformed_quiz(text):
+    with pytest.raises(ValueError):
+        quiz.parse_quiz(text)
+
+
+def test_creates_verified_quiz_with_current_json_format():
+    api = FakeApi()
+
+    result = _run(api)
+
+    assert result.choices[result.correct] == "富士山"
+    assert result.difficulty in quiz.DIFFICULTY_GUIDES
+    assert result.model == gemini.GEMINI_MODELS[0]
+    text_format = api.generated[0][1]["generationConfig"]["responseFormat"]["text"]
+    assert text_format == {"mimeType": "APPLICATION_JSON", "schema": quiz.QUIZ_SCHEMA}
+
+
+def test_blind_check_does_not_reveal_the_answer():
+    api = FakeApi()
+
+    _run(api)
+
+    blind, checked, _ = api.decisions
+    assert "正解:" not in blind["input"]
+    assert "3,776m" not in blind["input"]
+    assert "正解: 富士山" in checked["input"]
+
+
+def test_malformed_output_falls_back_to_next_model():
+    api = FakeApi(outputs=["壊れたJSON"])
+
+    assert _run(api).model == gemini.GEMINI_MODELS[1]
+
+
+@pytest.mark.parametrize("problem", list(quiz.CHECK_QUESTIONS))
+def test_rejects_quiz_with_problems(problem):
+    api = FakeApi(**{problem: 0.9})
+
+    assert _run(api) is None
+    assert len(api.generated) == quiz.MAX_ATTEMPTS
+
+
+def test_rejects_when_solver_is_confident_in_another_answer():
+    assert _run(FakeApi(other_answer=0.9)) is None
+
+
+def test_hard_quiz_is_kept_when_solver_is_only_unsure():
+    # 判定モデルが解けないだけで落とすと、難問が出なくなってしまう
+    assert _run(FakeApi(other_answer=0.5), genre="地理") is not None
+
+
+def test_unverified_quiz_is_never_used():
+    assert _run(FakeApi(decision_error=RuntimeError("decision down"))) is None
+
+
+def test_difficulty_rating_failure_does_not_block_the_quiz():
+    assert _run(FakeApi(score_error=RuntimeError("score not supported"))) is not None
+
+
+def test_parse_accepts_json_in_code_block():
+    draft = quiz.parse_quiz(f"```json\n{_draft_json()}\n```")
+
+    assert draft.choices[draft.correct] == "富士山"
+
+
+def test_facts_are_checked_against_wikipedia(check_facts):
+    result = _run(FakeApi(), genre="地理")
+
+    check_facts.assert_awaited_once_with(
+        result.question,
+        result.choices,
+        result.correct,
+        result.explanation,
+        ["富士山", "日本の山一覧"],
+        ["富士山", "北岳", "奥穂高岳", "槍ヶ岳"],
+    )
+
+
+def test_quiz_contradicting_wikipedia_is_rejected(check_facts):
+    check_facts.side_effect = None
+    check_facts.return_value = fact_check.FactCheck(["contradicted_claim_1"], "")
+
+    assert _run(FakeApi(), genre="地理") is None
+    assert check_facts.await_count == quiz.MAX_ATTEMPTS
+
+
+def test_only_the_verified_explanation_is_used(check_facts):
+    check_facts.side_effect = None
+    check_facts.return_value = fact_check.FactCheck([], "裏付けられた文。")
+
+    assert _run(FakeApi(), genre="地理").explanation == "裏付けられた文。"
+
+
+def test_wikipedia_outage_stops_without_using_the_quiz(check_facts):
+    check_facts.side_effect = fact_check.SourceUnavailableError("down")
+
+    assert _run(FakeApi(), genre="地理") is None
+    check_facts.assert_awaited_once()
+
+
+def test_quota_error_in_the_fact_check_stops_the_run(check_facts):
+    check_facts.side_effect = fact_check.QuotaExceededError("limit")
+    api = FakeApi()
+
+    assert _run(api, genre="地理") is None
+    assert len(api.generated) == 1
+
+
+def test_quota_error_in_the_first_check_stops_the_run(monkeypatch):
+    monkeypatch.setattr(gemini_decision.decide.retry, "wait", wait_none())
+    api = FakeApi(decision_error=APIError("too many requests", status_code=429))
+
+    assert _run(api, genre="地理") is None
+    assert len(api.generated) == 1
+
+
+def test_quota_error_of_every_generation_model_stops_the_run():
+    error = APIError("too many requests", status_code=429)
+    with patch("libs.gemini._generate_with_model", new=AsyncMock(side_effect=error)) as generate:
+        assert asyncio.run(quiz.create_quiz()) is None
+
+    assert generate.await_count == len(gemini.GEMINI_MODELS)
+
+
+def test_other_api_errors_do_not_stop_the_run():
+    api = FakeApi(decision_error=APIError("bad request", status_code=400))
+
+    assert _run(api, genre="地理") is None
+    assert len(api.generated) == quiz.MAX_ATTEMPTS
+
+
+def test_wikipedia_is_not_accessed_for_already_rejected_quiz(check_facts):
+    assert _run(FakeApi(is_wrong=0.9), genre="地理") is None
+    check_facts.assert_not_awaited()
+
+
+@pytest.mark.parametrize("genre", sorted(quiz.UNSOURCED_GENRES))
+def test_calculation_quiz_must_be_solved_instead(check_facts, genre):
+    assert genre in quiz.GENRES
+    assert _run(FakeApi(other_answer=0.1), genre=genre) is not None
+    # ほかのジャンルなら許す程度の迷いでも、計算や推理の問題では使わない
+    assert _run(FakeApi(other_answer=0.5), genre=genre) is None
+    check_facts.assert_not_awaited()
+
+
+def test_only_the_given_models_are_used():
+    api = FakeApi(outputs=["壊れたJSON"] * 6)
+
+    assert _run(api, models=gemini.PREFERRED_MODELS) is None
+    assert len(api.generated) == quiz.MAX_ATTEMPTS * 2
+    assert not any("flash-lite" in url for url, _ in api.generated)
+
+
+def test_returns_none_without_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY")
+    api = FakeApi()
+
+    assert _run(api) is None
+    assert api.generated == []
+
+
+def test_prompt_avoids_recent_questions_and_genres():
+    # 両方のグループのジャンルを混ぜる
+    used = [*quiz.SUBCULTURE_GENRES[:5], *quiz.OTHER_GENRES[:5]]
+    recent = [(genre, f"過去問{i}") for i, genre in enumerate(used)]
+    api = FakeApi()
+
+    result = _run(api, recent)
+
+    prompt = api.generated[0][1]["contents"][0]["parts"][0]["text"]
+    assert "過去問0" in prompt and "過去問9" in prompt
+    assert result.genre not in used
+
+
+# --- サブカルチャー系の割合 ---
+
+
+def test_genres_never_run_out():
+    for group in (quiz.SUBCULTURE_GENRES, quiz.OTHER_GENRES):
+        assert len(group) > quiz.RECENT_GENRES
+        recent = group[: quiz.RECENT_GENRES]
+        assert quiz.choose_genre(group is quiz.SUBCULTURE_GENRES, recent) not in recent
+    assert len(set(quiz.GENRES)) == len(quiz.GENRES)
+    assert set(quiz.OTHER_GENRES) >= quiz.UNSOURCED_GENRES
+
+
+@pytest.mark.parametrize(
+    ("subculture", "others", "chance"),
+    [(0, 0, 0.5), (5, 5, 0.5), (3, 7, 0.7), (7, 3, 0.3), (0, 10, 0.8), (10, 0, 0.2), (1, 0, 0.2)],
+)
+def test_chance_follows_recent_ratio(subculture, others, chance):
+    recent = quiz.SUBCULTURE_GENRES[:subculture] + quiz.OTHER_GENRES[:others]
+
+    with patch("libs.quiz.random.random", return_value=chance - 0.01):
+        assert quiz.choose_is_subculture(recent)
+    with patch("libs.quiz.random.random", return_value=chance + 0.01):
+        assert not quiz.choose_is_subculture(recent)
+
+
+# (サブカルチャー系, それ以外)が、1回の作成で検証に通る確率
+@pytest.mark.parametrize("pass_rates", [(1.0, 1.0), (0.6, 0.9), (0.9, 0.6)])
+def test_about_half_of_the_quizzes_are_subculture(pass_rates):
+    random.seed(0)
+    history: list[str] = []  # 新しい順
+    while len(history) < 3000:
+        is_subculture = quiz.choose_is_subculture(history)
+        genre = quiz.choose_genre(is_subculture, history)
+        assert genre not in history[: quiz.RECENT_GENRES]
+        if random.random() < pass_rates[0 if is_subculture else 1]:
+            history.insert(0, genre)
+
+    ratio = sum(genre in quiz.SUBCULTURE_GENRES for genre in history) / len(history)
+    assert 0.4 < ratio < 0.6
+
+
+@pytest.mark.parametrize("is_subculture", [True, False])
+def test_group_stays_the_same_across_retries(is_subculture):
+    api = FakeApi(is_wrong=0.9)
+    with patch(
+        "libs.quiz.choose_is_subculture", side_effect=[is_subculture] + [not is_subculture] * 5
+    ):
+        _run(api)
+
+    group = quiz.SUBCULTURE_GENRES if is_subculture else quiz.OTHER_GENRES
+    prompts = [body["contents"][0]["parts"][0]["text"] for _, body in api.generated]
+    genres = [p.split("ジャンル: ")[1].splitlines()[0] for p in prompts]
+    assert len(genres) == quiz.MAX_ATTEMPTS
+    assert set(genres) <= set(group)
+
+
+def test_difficulty_stays_the_same_across_retries():
+    api = FakeApi(is_wrong=0.9)
+
+    _run(api)
+
+    lines = {
+        next(
+            line
+            for line in body["contents"][0]["parts"][0]["text"].splitlines()
+            if line.startswith("難易度:")
+        )
+        for _, body in api.generated
+    }
+    assert len(lines) == 1
+
+
+def test_every_difficulty_has_a_guide_and_iq_level():
+    assert list(quiz.DIFFICULTY_GUIDES) == list(range(1, 11))
+    assert set(quiz.IQ_LEVELS) == set(quiz.DIFFICULTY_GUIDES)

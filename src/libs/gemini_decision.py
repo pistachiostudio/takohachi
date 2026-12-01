@@ -4,9 +4,14 @@
 1リクエストでまとめて評価できる。
 """
 
+import logging
 import os
 
-from libs.http_client import HTTPClient, retry_transient
+from tenacity import retry_if_exception
+
+from libs.http_client import TRANSIENT_STATUS_CODES, APIError, HTTPClient, retry_transient
+
+logger = logging.getLogger(__name__)
 
 DECISIONS_API_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DECISION_MODEL = "gemini-decision-1"
@@ -33,4 +38,16 @@ async def decide(input: str, questions: dict, timeout: float = 30) -> dict[str, 
         json={"model": DECISION_MODEL, "input": input, "questions": questions},
         timeout=timeout,
     )
+    # 無料枠の上限(1分に5万トークン。プロジェクト全体で共有)に近づいていないか確認するため。
+    tokens = res.get("usage", {}).get("total_input_tokens")
+    logger.info("Gemini Decision: input_tokens=%s input_chars=%d", tokens, len(input))
     return res["answers"]
+
+
+def _is_overloaded(error: BaseException) -> bool:
+    return isinstance(error, APIError) and error.status_code in TRANSIENT_STATUS_CODES - {429}
+
+
+# 長い文章を送るとき用のdecide。429のときにすぐ送り直すと、その分も1分ごとの上限に
+# 数えられることがあるため、429では再試行しない(呼び出し側で1分以上待つ)。
+decide_long = decide.retry_with(retry=retry_if_exception(_is_overloaded))
