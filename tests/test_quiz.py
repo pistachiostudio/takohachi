@@ -394,6 +394,12 @@ def test_difficulty_stays_the_same_across_retries():
     assert len(lines) == 1
 
 
+def test_easy_difficulties_are_not_chosen():
+    chosen = {_run(FakeApi()).difficulty for _ in range(300)}
+
+    assert chosen == set(range(3, 11))
+
+
 def test_every_difficulty_has_a_guide_and_iq_level():
     assert list(quiz.DIFFICULTY_GUIDES) == list(range(1, 11))
     assert set(quiz.IQ_LEVELS) == set(quiz.DIFFICULTY_GUIDES)

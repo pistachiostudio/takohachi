@@ -65,6 +65,8 @@ DIFFICULTY_GUIDES = {
     9: "その分野の専門家や上級のクイズ愛好家向け",
     10: "専門家でも迷う超難問",
 }
+# Geminiで作る問題の、一番低い難易度。判定モデルは1〜10で見積もるので、目安は1から残す。
+MIN_DIFFICULTY = 3
 # 難易度を「IQ〇〇レベル」と表示するための、お遊びの対応表(実際のIQとは関係ない)。
 IQ_LEVELS = {1: 80, 2: 85, 3: 90, 4: 95, 5: 100, 6: 110, 7: 120, 8: 130, 9: 140, 10: 150}
 
@@ -404,7 +406,7 @@ async def create_quiz(
     # 難易度はAIに任せると中くらいに偏るため、コード側で均等に選ぶ。
     # 作り直しのたびに選び直すと、検証に通りやすい簡単な問題に偏るため、1回だけ選ぶ。
     # サブカルチャー系にするかどうかも、同じ理由で1回だけ選ぶ。
-    difficulty = random.choice(list(DIFFICULTY_GUIDES))
+    difficulty = random.choice([d for d in DIFFICULTY_GUIDES if d >= MIN_DIFFICULTY])
     is_subculture = choose_is_subculture(recent_genres)
 
     max_attempts = SAVING_MAX_ATTEMPTS if save_quota else MAX_ATTEMPTS
