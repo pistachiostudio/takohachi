@@ -9,6 +9,12 @@ from libs.quiz import Quiz
 
 DB_PATH = "/data/takohachi.db"
 
+# 出題待ちの問題は、quiz_date に出題日の代わりに次の文字で始まるIDを入れて保存し、
+# 出題するときに出題日へ書き換える(出題前なので、ボタンや回答には影響しない)。
+# IDの小さい順に出題するので、後ろには古い順に並ぶ値(日時やDiscordのID)を付ける。
+USER_PREFIX = "user-"  # ユーザーが投稿した問題(/quizadd)
+STOCK_PREFIX = "stock-"  # Geminiで作り置きした問題
+
 # 1日1問・1人1回は、どちらもDBの主キーで保証する(同時に処理されても重複しない)。
 SCHEMA = """
 create table if not exists quizzes (
@@ -89,22 +95,85 @@ def get_quiz(conn: sqlite3.Connection, quiz_date: str) -> StoredQuiz | None:
 
 
 def save_quiz(conn: sqlite3.Connection, quiz_date: str, quiz: Quiz) -> None:
-    """その日の問題を保存する。すでにある場合は例外(sqlite3.IntegrityError)になる。"""
+    """問題を保存する。同じ quiz_date の問題がすでにある場合は例外(sqlite3.IntegrityError)。"""
     with conn:
-        conn.execute(
-            "insert into quizzes (quiz_date, genre, difficulty, question, choices, correct, "
-            "explanation, model) values (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                quiz_date,
-                quiz.genre,
-                quiz.difficulty,
-                quiz.question,
-                json.dumps(quiz.choices, ensure_ascii=False),
-                quiz.correct,
-                quiz.explanation,
-                quiz.model,
-            ),
-        )
+        _insert_quiz(conn, quiz_date, quiz)
+
+
+def _insert_quiz(conn: sqlite3.Connection, quiz_date: str, quiz: Quiz) -> None:
+    conn.execute(
+        "insert into quizzes (quiz_date, genre, difficulty, question, choices, correct, "
+        "explanation, model) values (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            quiz_date,
+            quiz.genre,
+            quiz.difficulty,
+            quiz.question,
+            json.dumps(quiz.choices, ensure_ascii=False),
+            quiz.correct,
+            quiz.explanation,
+            quiz.model,
+        ),
+    )
+
+
+def count_waiting(conn: sqlite3.Connection, prefix: str) -> int:
+    """IDが prefix(USER_PREFIX か STOCK_PREFIX)で始まる、出題待ちの問題の数を返す。"""
+    return conn.execute(
+        "select count(*) from quizzes where quiz_date like ?", (prefix + "%",)
+    ).fetchone()[0]
+
+
+def _take_oldest(conn: sqlite3.Connection, quiz_date: str, prefix: str) -> bool:
+    """出題待ちで一番古い問題を、quiz_date の問題にする。出題待ちがなければFalse。"""
+    cur = conn.execute(
+        "update quizzes set quiz_date = ? "
+        "where quiz_date = (select min(quiz_date) from quizzes where quiz_date like ?)",
+        (quiz_date, prefix + "%"),
+    )
+    return bool(cur.rowcount)
+
+
+def claim_user_quiz(conn: sqlite3.Connection, quiz_date: str) -> Quiz | None:
+    """投稿された問題のうち一番古いものを quiz_date の問題にして返す。なければNone。"""
+    with conn:
+        if not _take_oldest(conn, quiz_date, USER_PREFIX):
+            return None
+    return get_quiz(conn, quiz_date).quiz
+
+
+def claim_daily_quiz(
+    conn: sqlite3.Connection, quiz_date: str, fallbacks: list[Quiz]
+) -> tuple[StoredQuiz, bool]:
+    """quiz_date に出す問題を必ず1つ決め、(問題, 今回決めたか) を返す。
+
+    すでに決まっていればそれを返し、なければユーザーが投稿した問題、Geminiの作り置きの順に、
+    それぞれ古いものから使う。どちらもなければ、予備の問題(fallbacks)から、まだ出していない
+    もの、または一番前に出したものを使う。
+    """
+    with conn:
+        # 確認してから書き換えるまでの間に、ほかの処理が同じ問題を使わないようにする。
+        conn.execute("begin immediate")
+        stored = get_quiz(conn, quiz_date)
+        if stored and (stored.message_id or not stored.voided):
+            return stored, False
+        if stored:
+            # 投稿前に対象外にした問題は、記録を残したまま別の問題に差し替える。
+            conn.execute(
+                "update quizzes set quiz_date = quiz_date || '-void-' || rowid "
+                "where quiz_date = ?",
+                (quiz_date,),
+            )
+
+        if not any(
+            _take_oldest(conn, quiz_date, prefix) for prefix in (USER_PREFIX, STOCK_PREFIX)
+        ):
+            last_used = dict(
+                conn.execute("select question, max(quiz_date) from quizzes group by question")
+            )
+            quiz = min(fallbacks, key=lambda q: last_used.get(q.question, ""))
+            _insert_quiz(conn, quiz_date, quiz)
+        return get_quiz(conn, quiz_date), True
 
 
 def mark_posted(conn: sqlite3.Connection, quiz_date: str, message_id: int) -> None:

@@ -1,22 +1,42 @@
 import asyncio
 import logging
 import os
+import sqlite3
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.wt_task import CHANNEL_ID
 from libs import quiz_db
+from libs.fallback_quizzes import get_fallback_quizzes
 from libs.gemini import PREFERRED_MODELS
 from libs.quiz import Quiz as QuizData
 from libs.quiz import create_quiz
 from libs.utils import now_jst
 from settings import GUILD_ID
 from views.quiz import QuizButton, build_quiz_embed, build_quiz_view, custom_id_prefix
+from views.quiz_submit import QuizSubmission
 
 logger = logging.getLogger(__name__)
+
+# 作り置きしておく問題の数。GeminiやWikipediaが使えない日が続いても、この日数分は出題できる。
+STOCK_TARGET = 7
+# 作り置きがこの数より少なければ、軽量モデルも使い、この数になるまで続けて作る。
+STOCK_LOW = 3
+
+# クイズの出題を始める日。この日より前には自動で出題しない。
+FIRST_QUIZ_DATE = date(2026, 12, 2)
+# この時刻以降にその日のクイズが未投稿なら、朝の投稿を待たずに投稿する。
+CATCH_UP_TIME = time(7, 20)
+# 朝の処理が終わらない場合も、この時刻を過ぎたら待たずに投稿する。
+CATCH_UP_FORCE_TIME = time(8, 0)
+
+# 失敗したときに、次に試すまでの秒数(この数だけ再試行する)
+CLAIM_RETRY_DELAYS = [1, 2]
+SEND_RETRY_DELAYS = [5, 10, 15]
 
 
 def is_production() -> bool:
@@ -43,6 +63,32 @@ def _mark_posted(quiz_date: str, message_id: int) -> None:
         quiz_db.mark_posted(conn, quiz_date, message_id)
 
 
+def _claim(quiz_date: str) -> tuple[quiz_db.StoredQuiz, bool]:
+    with quiz_db.connect() as conn:
+        return quiz_db.claim_daily_quiz(conn, quiz_date, get_fallback_quizzes())
+
+
+def _claim_user_quiz(quiz_date: str) -> QuizData | None:
+    with quiz_db.connect() as conn:
+        return quiz_db.claim_user_quiz(conn, quiz_date)
+
+
+def _add_user_quiz(submission_id: int, quiz: QuizData) -> int:
+    """投稿された問題を保存し、出題待ちの投稿の数を返す。"""
+    with quiz_db.connect() as conn:
+        try:
+            quiz_db.save_quiz(conn, f"{quiz_db.USER_PREFIX}{submission_id}", quiz)
+        except sqlite3.IntegrityError:
+            # 前回は保存だけ成功していた場合。同じ問題を二重に登録しない。
+            logger.info("User quiz %d was already saved", submission_id)
+        return quiz_db.count_waiting(conn, quiz_db.USER_PREFIX)
+
+
+def _count_waiting(prefix: str) -> int:
+    with quiz_db.connect() as conn:
+        return quiz_db.count_waiting(conn, prefix)
+
+
 def _get_stats(user_id: int) -> tuple[int, int]:
     with quiz_db.connect() as conn:
         return quiz_db.get_stats(conn, user_id)
@@ -58,15 +104,29 @@ class Quiz(commands.Cog):
         self.bot = bot
         # クイズを1問ずつ順番に作るためのロック(似た問題を避けるため、直前の問題も参照する)
         self._lock = asyncio.Lock()
+        # 朝の投稿と catch_up が重なっても、二重に投稿しないためのロック
+        self._post_lock = asyncio.Lock()
+        # 投稿済みのクイズ {quiz_date: メッセージID}。DBへの記録に失敗しても、二重に投稿しない。
+        self._sent: dict[str, int] = {}
+        # 朝の処理(cogs.wt_task)の実行中か。catch_up が朝の投稿を追い越さないようにする。
+        self.morning_in_progress = False
 
     async def cog_load(self):
         # 再起動前に投稿したクイズのボタンも使えるようにする。
         self.bot.add_dynamic_items(QuizButton)
+        # 環境名を読み違えるとクイズがまったく出なくなるため、起動直後に確認できるようにする。
+        logger.info(
+            "Quiz auto-post: %s (RAILWAY_ENVIRONMENT_NAME=%s)",
+            "enabled" if is_production() else "disabled",
+            os.getenv("RAILWAY_ENVIRONMENT_NAME"),
+        )
         if is_production():
-            self.prepare_daily_quiz.start()
+            self.fill_stock.start()
+            self.catch_up.start()
 
     async def cog_unload(self):
-        self.prepare_daily_quiz.cancel()
+        self.fill_stock.cancel()
+        self.catch_up.cancel()
         self.bot.remove_dynamic_items(QuizButton)
 
     async def _find_posted(
@@ -90,7 +150,7 @@ class Quiz(commands.Cog):
         """quiz_date のクイズを作って保存する(投稿はしない)。用意できなければNoneを返す。
 
         すでに保存されていれば、新しく作らずにそれを返す。
-        quiz_date は出題日。/quizpost では、何度でも出題できるように後ろに番号が付く。
+        quiz_date は、作り置きでは「stock-」で始まるID、/quizpost では出題日に番号を付けたID。
         models と timeout は create_quiz を参照。
         """
         async with self._lock:
@@ -111,58 +171,154 @@ class Quiz(commands.Cog):
         )
         await asyncio.to_thread(_mark_posted, quiz_date, message.id)
 
+    async def _is_posted(self, channel: discord.abc.Messageable, quiz_date: str) -> bool:
+        """記録に失敗していても、実際に投稿済みかを確認する。投稿済みなら記録も直す。"""
+        message_id = self._sent.get(quiz_date)
+        if message_id is None:
+            try:
+                message = await self._find_posted(channel, quiz_date)
+            except Exception:
+                # 確認できないだけでクイズが出なくならないように、未投稿とみなす。
+                logger.exception("Failed to look for the posted quiz")
+                return False
+            if message is None:
+                return False
+            message_id = message.id
+        self._sent[quiz_date] = message_id
+        try:
+            await asyncio.to_thread(_mark_posted, quiz_date, message_id)
+        except Exception:
+            logger.exception("Failed to record the posted quiz")
+        return True
+
     async def get_daily_quiz(
         self, channel: discord.abc.Messageable, quiz_date: str
     ) -> QuizData | None:
-        """朝の投稿(cogs.wt_task)に続けて出すクイズを返す。出せるものがなければNoneを返す。
+        """その日に出すクイズを返す。投稿済みの場合だけNoneを返す(本番以外では常にNone)。
 
-        朝の投稿を止めたり遅らせたりしないよう、ここではクイズを作らず、例外も出さない。
+        作り置きや予備の問題から選ぶだけなので、GeminiやWikipediaが使えなくても必ず返せる。
+        例外は出さない。DBが使えず用意できない場合もNoneを返すが、あとで catch_up が再試行する。
         """
         if not is_production():
             return None
-        try:
-            stored, _ = await asyncio.to_thread(_load, quiz_date)
-            if stored is None:
-                logger.warning("Daily quiz is not ready; skipping today's quiz")
+        for delay in [*CLAIM_RETRY_DELAYS, None]:
+            try:
+                stored, is_new = await asyncio.to_thread(_claim, quiz_date)
+            except Exception:
+                logger.exception("Failed to get daily quiz")
+                if delay is not None:
+                    await asyncio.sleep(delay)
+                continue
+            if stored.message_id:
                 return None
-            # 投稿前に /quizvoid で対象外にした問題も出さない。
-            if stored.message_id or stored.voided:
-                return None
-            # 投稿の直後に落ちて記録できていない場合は、もう一度投稿せずに記録だけ直す。
-            message = await self._find_posted(channel, quiz_date)
-            if message is not None:
-                await asyncio.to_thread(_mark_posted, quiz_date, message.id)
+            # 前に決めた問題なら、投稿の直後に落ちて記録できていない可能性がある。
+            if not is_new and await self._is_posted(channel, quiz_date):
                 return None
             return stored.quiz
-        except Exception:
-            logger.exception("Failed to get daily quiz")
-            return None
+        return None
 
-    @tasks.loop(hours=1)
-    async def prepare_daily_quiz(self):
-        """次に出すクイズを前もって作っておく。できていなければ1時間ごとに再挑戦する。
+    async def post_daily_quiz(
+        self, channel: discord.abc.Messageable, quiz_date: str, quiz: QuizData
+    ) -> None:
+        """get_daily_quiz で選んだクイズを投稿する。失敗したら、少し待って再試行する。
 
-        8時以降は翌日分、0〜5時台は当日分を作る。6〜7時台は朝の投稿と重ならないように作らない。
-        時間に余裕があるので、日中は軽量モデルを使わず、1モデルあたりの待ち時間も長くする。
-        日付が変わっても用意できていなければ、軽量モデルも使う。
+        例外は出さない。すべて失敗しても、あとで catch_up が再試行する。
+        """
+        async with self._post_lock:
+            if quiz_date in self._sent:
+                return
+            for delay in [*SEND_RETRY_DELAYS, None]:
+                try:
+                    message = await channel.send(
+                        embed=build_quiz_embed(quiz), view=build_quiz_view(quiz_date)
+                    )
+                except Exception:
+                    logger.exception("Failed to post daily quiz")
+                    if delay is None:
+                        return
+                    await asyncio.sleep(delay)
+                    # エラーになっても、実際には投稿できていることがある。
+                    if await self._is_posted(channel, quiz_date):
+                        return
+                    continue
+
+                logger.info("Daily quiz (%s) was posted", quiz_date)
+                self._sent[quiz_date] = message.id
+                try:
+                    await asyncio.to_thread(_mark_posted, quiz_date, message.id)
+                except Exception:
+                    # 投稿は成功しているので送り直さない。記録は catch_up が直す。
+                    logger.exception("Failed to record the posted quiz")
+                return
+
+    @tasks.loop(minutes=10)
+    async def catch_up(self):
+        """その日のクイズが未投稿なら投稿する(送信の失敗や、7時にBotが止まっていた場合の備え)。
+
+        普段は朝の投稿に続けて出すので、ここでは投稿済みと確認するだけになる。
         """
         now = now_jst()
-        if now.hour in (6, 7):
+        if now.date() < FIRST_QUIZ_DATE or now.time() < CATCH_UP_TIME:
             return
-        is_today = now.hour < 6
-        quiz_date = (now.date() + timedelta(days=0 if is_today else 1)).isoformat()
+        if self.morning_in_progress and now.time() < CATCH_UP_FORCE_TIME:
+            return
         try:
-            quiz = await self.prepare_quiz(
-                quiz_date, models=None if is_today else PREFERRED_MODELS, timeout=180
-            )
-            logger.info("Daily quiz (%s): %s", quiz_date, "ready" if quiz else "not ready")
+            quiz_date = now.date().isoformat()
+            channel = self.bot.get_channel(CHANNEL_ID) or await self.bot.fetch_channel(CHANNEL_ID)
+            quiz = await self.get_daily_quiz(channel, quiz_date)
+            if quiz is not None:
+                logger.warning("Daily quiz (%s) was not posted yet; posting it now", quiz_date)
+                await self.post_daily_quiz(channel, quiz_date, quiz)
+        except Exception:
+            # ここで捕まえないとループが止まり、以降の再試行がされなくなる。
+            logger.exception("Failed to catch up on the daily quiz")
+
+    @tasks.loop(hours=1)
+    async def fill_stock(self):
+        """作り置きが STOCK_TARGET 問になるまで、1時間ごとに問題を作る。
+
+        余裕があるうちは上位モデルだけで1問ずつ作り、少なくなったら軽量モデルも使って続けて作る。
+        朝の投稿で雑学を作る時間と重ならないように、6〜7時台は始めない。
+        ユーザーが投稿した問題が残っている間は、Geminiでは作らない。
+        """
+        if now_jst().hour in (6, 7):
+            return
+        try:
+            while (
+                count := await asyncio.to_thread(_count_waiting, quiz_db.STOCK_PREFIX)
+            ) < STOCK_TARGET:
+                user_count = await asyncio.to_thread(_count_waiting, quiz_db.USER_PREFIX)
+                if user_count:
+                    logger.info("Quiz stock: paused (%d user quizzes waiting)", user_count)
+                    return
+                is_low = count < STOCK_LOW
+                stock_id = f"{quiz_db.STOCK_PREFIX}{now_jst():%Y%m%d%H%M%S%f}"
+                quiz = await self.prepare_quiz(
+                    stock_id, models=None if is_low else PREFERRED_MODELS, timeout=180
+                )
+                result = "added 1 quiz" if quiz else "failed to add a quiz"
+                logger.info("Quiz stock: %s (before: %d/%d)", result, count, STOCK_TARGET)
+                if quiz is None or count + 1 >= STOCK_LOW:
+                    return
         except Exception:
             # ここで捕まえないとループが止まり、以降の再挑戦がされなくなる。
-            logger.exception("Failed to prepare daily quiz")
+            logger.exception("Failed to fill the quiz stock")
 
-    @prepare_daily_quiz.before_loop
-    async def before_prepare_daily_quiz(self):
+    @catch_up.before_loop
+    @fill_stock.before_loop
+    async def before_loops(self):
         await self.bot.wait_until_ready()
+
+    @app_commands.command(
+        name="quizadd",
+        description="クイズの問題を投稿します。質問に順番に答えるだけで作れます。",
+    )
+    async def quizadd(self, interaction: discord.Interaction):
+        # コマンドのIDを使うので、保存をやり直しても同じ投稿だと分かる。
+        async def save(quiz: QuizData) -> int:
+            return await asyncio.to_thread(_add_user_quiz, interaction.id, quiz)
+
+        await QuizSubmission(save).start(interaction)
 
     @app_commands.command(name="quizstats", description="自分のクイズの正答率を表示します。")
     async def quizstats(self, interaction: discord.Interaction):
@@ -220,9 +376,15 @@ class QuizTest(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         # 実行ごとに違うIDを付けて別の問題として保存し、前のクイズのボタンや回答と混ざらないようにする。
         quiz_date = f"{now_jst().date().isoformat()}-{interaction.id}"
-        quiz = await self.quiz.prepare_quiz(quiz_date)
+        # 本番と同じく、ユーザーが投稿した問題を優先する。
+        quiz = await asyncio.to_thread(_claim_user_quiz, quiz_date)
         if quiz is None:
-            result = ":warning: クイズを用意できませんでした。詳しくはログを確認してください。"
+            quiz = await self.quiz.prepare_quiz(quiz_date)
+        if quiz is None:
+            result = (
+                ":warning: 今回作った問題は、どれも確認に合格しませんでした。詳しくはログを確認して"
+                "ください。(本番では、作り置きか予備の問題を出すので休みにはなりません)"
+            )
         else:
             await self.quiz.send_quiz(interaction.channel, quiz_date, quiz)
             result = "クイズを投稿しました。"

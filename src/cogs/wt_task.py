@@ -1,12 +1,17 @@
 import asyncio
 import logging
 import random
+from datetime import datetime
+from typing import TYPE_CHECKING
 
 import discord
 from discord.ext import commands, tasks
 
 from libs.trivia import format_trivia_section, get_trivia
 from libs.utils import get_stock_price, get_weather, get_what_today, now_jst
+
+if TYPE_CHECKING:
+    from cogs.quiz import Quiz
 
 logger = logging.getLogger(__name__)
 
@@ -55,10 +60,22 @@ class WTTasks(commands.Cog):
         if not (today.hour == 7 and today.minute <= 9):
             return
 
-        channel = self.bot.get_channel(CHANNEL_ID)
-        # クイズ(cogs.quiz)は前もって作ってある。朝の投稿のあとすぐに出せるよう、先に読み込んでおく。
-        quiz_date = today.date().isoformat()
+        # 朝の投稿より先に、クイズだけが投稿されないようにする(cogs.quiz の catch_up)。
         quiz_cog = self.bot.get_cog("Quiz")
+        if quiz_cog is None:
+            await self._post(today, None)
+            return
+        quiz_cog.morning_in_progress = True
+        try:
+            await self._post(today, quiz_cog)
+        finally:
+            quiz_cog.morning_in_progress = False
+
+    async def _post(self, today: datetime, quiz_cog: "Quiz | None"):
+        """朝の投稿をして、続けてクイズを投稿する。"""
+        channel = self.bot.get_channel(CHANNEL_ID)
+        # 朝の投稿のあとすぐに出せるよう、クイズは先に作り置きから選んでおく。
+        quiz_date = today.date().isoformat()
         quiz = await quiz_cog.get_daily_quiz(channel, quiz_date) if quiz_cog else None
 
         try:
@@ -89,10 +106,7 @@ class WTTasks(commands.Cog):
         # 必ず朝の投稿の送信が終わってから、間に別の処理をはさまずにクイズを送る。
         # 朝の投稿に失敗した日もクイズは出す。
         if quiz is not None:
-            try:
-                await quiz_cog.send_quiz(channel, quiz_date, quiz)
-            except Exception:
-                logger.exception("Failed to post daily quiz")
+            await quiz_cog.post_daily_quiz(channel, quiz_date, quiz)
 
     # デプロイ後Botが完全に起動してからタスクを回す
     @printer.before_loop

@@ -68,7 +68,9 @@ QUIZ_PROMPT = (
     "- 問題文は200文字以内、選択肢はそれぞれ40文字以内、解説は150文字以内にすること。\n"
     "- 選択肢はあとで並べ替えるので、選択肢の文に番号や記号を付けず、"
     "問題文や解説でも選択肢の番号に触れないこと。\n"
-    "- 解説は、なぜそれが正解なのかを中心に、短く分かりやすく書くこと。\n"
+    "- 解説は、1文目になぜそれが正解なのかを書き、全体を短く分かりやすくすること。"
+    # 裏付けられない文は、2文目以降なら確認のときに削るため(fact_check)。
+    "2文目以降は、どの文が削られても意味が通るように、それぞれ独立した文にすること。\n"
     # 正解の判定に関係のない細かい情報には間違いが混ざりやすく、検証でも見逃すことがあるため。
     "- 間違いの選択肢の細かい数字・年号などは、正解の理由を説明するのに必要な場合だけ"
     "書くこと。少しでも不確かな情報は書かないこと。\n"
@@ -77,7 +79,8 @@ QUIZ_PROMPT = (
     "- 計算や推理の問題を除き、問題文・正解・解説のすべての文は、日本語版Wikipediaの記事で"
     "確認できる事実だけにすること。\n"
     "- search_terms には、問題文・正解・解説の事実が書かれている日本語版Wikipediaの記事名を"
-    "1〜4個書くこと。\n"
+    "1〜4個書くこと。1個目は正解の記事にし、同じ名前の別の記事と間違えない正式な記事名にすること"
+    "(例:ギリシア神話の女神なら「ヘラ」ではなく「ヘーラー」)。\n"
     "- 指定された形のJSONだけを出力すること。\n"
     "{avoid}"
 )
@@ -159,6 +162,36 @@ class Quiz(NamedTuple):
     model: str
 
 
+# ユーザーが投稿した問題の、ジャンルとモデル名の欄に入れる値。
+# 難易度は入力してもらわないので0にして、表示しない。
+USER_QUIZ_LABEL = "みんなの投稿"
+USER_QUIZ_DIFFICULTY = 0
+
+
+def has_duplicates(choices: Sequence[str]) -> bool:
+    """同じ選択肢があるか(大文字と小文字の違いは区別しない)。"""
+    return len({choice.casefold() for choice in choices}) != len(choices)
+
+
+def make_user_quiz(
+    question: str, answer: str, wrong_answers: Sequence[str], explanation: str
+) -> Quiz:
+    """ユーザーが入力した内容から問題を作る。正解の位置はランダムに決める。"""
+    choices = [answer, *wrong_answers]
+    if len(choices) != 4 or has_duplicates(choices):
+        raise ValueError("選択肢が4つそろっていないか、重複しています")
+    random.shuffle(choices)
+    return Quiz(
+        USER_QUIZ_LABEL,
+        USER_QUIZ_DIFFICULTY,
+        question,
+        choices,
+        choices.index(answer),
+        explanation,
+        USER_QUIZ_LABEL,
+    )
+
+
 class _Draft(NamedTuple):
     question: str
     choices: list[str]
@@ -192,7 +225,7 @@ def parse_quiz(text: str) -> _Draft:
     choices = [answer] + [
         _text(wrong, "wrong_answers", MAX_CHOICE_CHARS) for wrong in data["wrong_answers"]
     ]
-    if len(choices) != 4 or len({c.casefold() for c in choices}) != 4:
+    if len(choices) != 4 or has_duplicates(choices):
         raise ValueError("選択肢が4つそろっていないか、重複しています")
 
     # AIは正解を決まった位置に置きがちなので、並び順はコードで決める。
@@ -220,10 +253,7 @@ def build_prompt(genre: str, difficulty: int, recent_questions: list[str]) -> st
 
 
 async def find_problems(draft: _Draft, genre: str) -> list[str]:
-    """クイズを検証し、見つかった問題点のIDを返す(なければ空リスト)。
-
-    判定モデルだけの確認に通ったら、Wikipediaの記事とも照らし合わせる(fact_check)。
-    """
+    """Gemini Decisionでクイズを検証し、見つかった問題点のIDを返す(なければ空リスト)。"""
     answer = draft.choices[draft.correct]
     options = {str(i): choice for i, choice in enumerate(draft.choices, 1)}
     listed = "\n".join(f"{number}. {choice}" for number, choice in options.items())
@@ -260,14 +290,9 @@ async def find_problems(draft: _Draft, genre: str) -> list[str]:
     problems = [q for q, p in probabilities.items() if p >= REJECT_THRESHOLD]
     if disagreement >= DISAGREE_THRESHOLD:
         problems.append("disagreement")
-    if problems:
-        return problems
-
-    if genre in UNSOURCED_GENRES:
-        return [] if solved_probabilities[correct_key] >= SOLVE_THRESHOLD else ["not_solved"]
-    return await fact_check.find_unsupported(
-        draft.question, draft.choices, draft.correct, draft.explanation, draft.search_terms
-    )
+    if genre in UNSOURCED_GENRES and solved_probabilities[correct_key] < SOLVE_THRESHOLD:
+        problems.append("not_solved")
+    return problems
 
 
 async def log_rated_difficulty(draft: _Draft, difficulty: int) -> None:
@@ -329,6 +354,17 @@ async def create_quiz(
                 models=models,
             )
             problems = await find_problems(draft, genre)
+            if not problems and genre not in UNSOURCED_GENRES:
+                # 判定モデルだけの確認に通ったら、Wikipediaの記事とも照らし合わせる。
+                result = await fact_check.check(
+                    draft.question,
+                    draft.choices,
+                    draft.correct,
+                    draft.explanation,
+                    draft.search_terms,
+                )
+                problems = result.problems
+                draft = draft._replace(explanation=result.explanation)
         except fact_check.SourceUnavailableError:
             # 続けてアクセスするとWikipediaに負担をかけるため、今回はここでやめる。
             logger.exception("Wikipedia is unavailable; giving up for now")

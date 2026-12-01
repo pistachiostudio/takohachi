@@ -12,13 +12,15 @@ from libs.utils import JST
 QUIZ = Quiz("地理", 8, "一番高い山は？", ["北岳", "富士山", "槍ヶ岳", "穂高岳"], 1, "解説文", "m")
 
 
-def _run(quiz=QUIZ, has_quiz_cog=True, morning_error=None, quiz_error=None, weather_error=None):
+def _run(quiz=QUIZ, has_quiz_cog=True, morning_error=None, weather_error=None):
     """朝7時の処理を1回実行し、起きたことを順番どおりに記録して返す。"""
     events = []
 
     def record(name, result=None, error=None):
         async def run(*args, **kwargs):
             events.append(name)
+            if name == "morning":
+                quiz_cog.in_progress_during_post = quiz_cog.morning_in_progress
             if error:
                 raise error
             return result
@@ -27,11 +29,12 @@ def _run(quiz=QUIZ, has_quiz_cog=True, morning_error=None, quiz_error=None, weat
 
     channel = MagicMock(send=record("morning", error=morning_error))
     quiz_cog = MagicMock(
-        spec_set=["get_daily_quiz", "send_quiz"],
         get_daily_quiz=record("load quiz", quiz),
-        send_quiz=record("quiz", error=quiz_error),
+        post_daily_quiz=record("quiz"),
     )
-    cog = MagicMock()
+    quiz_cog.morning_in_progress = False
+    cog = WTTasks.__new__(WTTasks)
+    cog.bot = MagicMock()
     cog.bot.get_channel.return_value = channel
     cog.bot.get_cog.return_value = quiz_cog if has_quiz_cog else None
     get_trivia = record("trivia", Trivia("雑学", "m"))
@@ -52,7 +55,7 @@ def test_quiz_is_sent_right_after_the_morning_post():
 
     # 時間のかかる処理はすべて投稿の前に終わっていて、2つの投稿の間には何もない
     assert events == ["load quiz", "trivia", "market", "morning", "quiz"]
-    quiz_cog.send_quiz.assert_awaited_once_with(channel, "2026-12-02", QUIZ)
+    quiz_cog.post_daily_quiz.assert_awaited_once_with(channel, "2026-12-02", QUIZ)
 
 
 def test_trivia_is_told_about_the_quiz():
@@ -66,7 +69,7 @@ def test_morning_post_is_sent_alone_when_there_is_no_quiz(options):
     events, _, quiz_cog, get_trivia = _run(**options)
 
     assert events[-1] == "morning"
-    quiz_cog.send_quiz.assert_not_awaited()
+    quiz_cog.post_daily_quiz.assert_not_awaited()
     get_trivia.assert_awaited_once_with(None)
 
 
@@ -83,7 +86,9 @@ def test_quiz_is_still_sent_when_the_morning_post_fails(options):
     assert events[-1] == "quiz"
 
 
-def test_quiz_error_does_not_stop_the_loop():
-    events, *_ = _run(quiz_error=RuntimeError("discord down"))
+@pytest.mark.parametrize("options", [{}, {"morning_error": RuntimeError("discord down")}])
+def test_catch_up_is_held_back_only_during_the_morning_post(options):
+    _, _, quiz_cog, _ = _run(**options)
 
-    assert events[-2:] == ["morning", "quiz"]
+    assert quiz_cog.in_progress_during_post is True
+    assert quiz_cog.morning_in_progress is False

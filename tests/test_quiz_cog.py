@@ -7,14 +7,18 @@ import discord
 import pytest
 
 from cogs.quiz import Quiz as QuizCog
-from cogs.quiz import QuizTest, is_production
+from cogs.quiz import STOCK_LOW, STOCK_TARGET, QuizTest, _add_user_quiz, is_production
 from libs import quiz_db
+from libs.fallback_quizzes import _ENTRIES, get_fallback_quizzes
 from libs.gemini import PREFERRED_MODELS
 from libs.quiz import (
+    GENRES,
+    IQ_LEVELS,
     MAX_CHOICE_CHARS,
     MAX_EXPLANATION_CHARS,
     MAX_QUESTION_CHARS,
     Quiz,
+    make_user_quiz,
 )
 from libs.utils import JST, now_jst
 from views.quiz import QuizButton, build_quiz_embed, build_quiz_view, build_result_embed
@@ -263,10 +267,6 @@ def _prepare(times=1, create=None):
         return asyncio.run(scenario()), create
 
 
-def _get_daily_quiz(channel):
-    return asyncio.run(_cog().get_daily_quiz(channel, _today()))
-
-
 def test_prepare_creates_only_one_quiz_and_does_not_post_it():
     results, create = _prepare(times=2)
 
@@ -284,95 +284,418 @@ def test_prepare_can_be_retried_after_failure():
     assert results == [QUIZ]
 
 
-def test_prepared_quiz_is_returned_until_it_is_posted(monkeypatch):
-    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "production")
-    channel = FakeChannel()
-    assert _get_daily_quiz(channel) is None
+# --- 必ず出題するための備え ---
 
-    _save(_today())
-    assert _get_daily_quiz(channel) == QUIZ
+FALLBACKS = [QUIZ._replace(question=q) for q in ("予備1", "予備2")]
 
-    asyncio.run(_cog().send_quiz(channel, _today(), QUIZ))
-    assert _get_daily_quiz(channel) is None
+
+def _claim(day, fallbacks=FALLBACKS):
     with quiz_db.connect() as conn:
-        assert quiz_db.get_quiz(conn, _today()).message_id == "555"
+        stored, is_new = quiz_db.claim_daily_quiz(conn, day, fallbacks)
+        return stored.quiz.question, is_new
+
+
+def _message_id(day):
+    with quiz_db.connect() as conn:
+        return quiz_db.get_quiz(conn, day).message_id
+
+
+def _sent_message(day, message_id=777):
+    """クイズの投稿が、チャンネルの履歴に残っている状態を作る。"""
+    button = MagicMock(custom_id=f"quiz:{day}:0")
+    message = MagicMock(id=message_id, components=[MagicMock(children=[button])])
+    message.author.id = 1
+    return message
+
+
+@pytest.fixture
+def production(monkeypatch):
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "production")
+
+
+@pytest.fixture
+def sleep():
+    with patch("cogs.quiz.asyncio.sleep", new=AsyncMock()) as mock:
+        yield mock
+
+
+def test_oldest_stock_is_used_first_and_stays_the_same_for_the_day():
+    with quiz_db.connect() as conn:
+        quiz_db.save_quiz(conn, "stock-2", QUIZ._replace(question="新しい"))
+        quiz_db.save_quiz(conn, "stock-1", QUIZ._replace(question="古い"))
+
+    assert _claim("2026-12-02") == ("古い", True)
+    assert _claim("2026-12-02") == ("古い", False)
+    assert _claim("2026-12-03") == ("新しい", True)
+    with quiz_db.connect() as conn:
+        assert quiz_db.count_waiting(conn, quiz_db.STOCK_PREFIX) == 0
+
+
+def _user_quiz(question):
+    return make_user_quiz(question, "正解", ["a", "b", "c"], "解説")
+
+
+def test_user_quizzes_come_first_then_stock_then_fallback():
+    _save("stock-1")  # 作り置きのほうが先にあっても、投稿を優先する
+    assert _add_user_quiz(1529875810931052585, _user_quiz("投稿2")) == 1
+    assert _add_user_quiz(1529875810931052584, _user_quiz("投稿1")) == 2
+
+    questions = [_claim(f"2026-12-{day:02}")[0] for day in range(2, 6)]
+
+    assert questions == ["投稿1", "投稿2", QUIZ.question, "予備1"]
+
+
+def test_user_quiz_submitted_later_waits_for_the_next_day():
+    _save("stock-1")
+    assert _claim("2026-12-02") == (QUIZ.question, True)
+
+    _add_user_quiz(1, _user_quiz("投稿"))
+
+    assert _claim("2026-12-02") == (QUIZ.question, False)
+    assert _claim("2026-12-03") == ("投稿", True)
+
+
+def test_retrying_a_submission_does_not_add_it_twice():
+    quiz = _user_quiz("投稿")
+
+    assert _add_user_quiz(1, quiz) == 1
+    assert _add_user_quiz(1, quiz) == 1
+
+
+def test_author_can_answer_their_own_quiz():
+    quiz = _user_quiz("投稿")
+    _add_user_quiz(1, quiz)
+    _claim(DAY)
+
+    assert "正解です" in _press(quiz.correct).kwargs["embed"].title
+    with quiz_db.connect() as conn:
+        assert quiz_db.get_stats(conn, 42) == (1, 1)
+
+
+def test_waiting_user_quiz_is_not_listed_in_results():
+    _add_user_quiz(1, _user_quiz("投稿"))
+
+    assert _results() == []
+
+
+def test_user_quiz_embed_has_no_difficulty():
+    embed = build_quiz_embed(_user_quiz("投稿"))
+
+    assert "みんなの投稿" in embed.description
+    assert "難易度" not in embed.description
+    assert "IQ" not in embed.footer.text
+    assert "Powered by" not in embed.footer.text
+
+
+def test_quizadd_opens_the_first_question_and_saves_the_quiz():
+    async def scenario():
+        interaction = MagicMock(id=1529875810931052584)
+        interaction.response.send_modal = AsyncMock()
+        await QuizCog.quizadd.callback(_cog(), interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        assert modal.title == "まず問題文をください"
+        assert await modal.submission.save(_user_quiz("投稿")) == 1
+
+    asyncio.run(scenario())
+
+    assert _claim(DAY) == ("投稿", True)
+
+
+def test_everyone_can_use_quizadd():
+    assert QuizCog.quizadd.default_permissions is None
+    assert not QuizCog.quizadd.checks
+
+
+def test_fallback_quizzes_never_run_out():
+    questions = [_claim(f"2026-12-{day:02}")[0] for day in range(2, 7)]
+
+    # まだ出していないものから使い、なくなったら一番前に出したものを使う
+    assert questions == ["予備1", "予備2", "予備1", "予備2", "予備1"]
+
+
+def test_quiz_voided_before_posting_is_replaced():
+    _claim("2026-12-02")
+    with quiz_db.connect() as conn:
+        quiz_db.void_quiz(conn, "2026-12-02")
+    assert _claim("2026-12-02") == ("予備2", True)
+
+    with quiz_db.connect() as conn:
+        quiz_db.void_quiz(conn, "2026-12-02")
+    assert _claim("2026-12-02") == ("予備1", True)
+
+
+def test_quiz_voided_after_posting_is_not_replaced():
+    _claim("2026-12-02")
+    with quiz_db.connect() as conn:
+        quiz_db.mark_posted(conn, "2026-12-02", 555)
+        quiz_db.void_quiz(conn, "2026-12-02")
+
+    assert _claim("2026-12-02") == ("予備1", False)
+
+
+def test_stock_is_not_listed_in_results():
+    _save("stock-1")
+
+    assert _results() == []
+
+
+def test_fallback_quizzes_are_valid():
+    quizzes = get_fallback_quizzes()
+
+    assert len(quizzes) >= 14
+    assert len({quiz.question for quiz in quizzes}) == len(quizzes)
+    for quiz in quizzes:
+        assert quiz.genre in GENRES
+        assert quiz.difficulty in IQ_LEVELS
+        assert len(set(quiz.choices)) == 4
+        assert quiz.explanation
+        assert build_quiz_embed(quiz).description
+
+
+def test_fallback_answers_survive_the_shuffle():
+    expected = {entry[2]: entry[3] for entry in _ENTRIES}
+
+    for _ in range(20):
+        for quiz in get_fallback_quizzes():
+            assert quiz.choices[quiz.correct] == expected[quiz.question]
+
+
+def test_quiz_is_always_available_without_gemini_or_stock(production, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with patch("cogs.quiz.create_quiz", new=AsyncMock()) as create:
+        quiz = asyncio.run(_cog().get_daily_quiz(FakeChannel(), _today()))
+
+    assert quiz.model == "予備の問題"
+    create.assert_not_awaited()
 
 
 def test_daily_quiz_is_not_used_outside_production(monkeypatch):
     monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "takohachi-pr-294")
-    _save(_today())
 
-    assert _get_daily_quiz(FakeChannel()) is None
+    assert asyncio.run(_cog().get_daily_quiz(FakeChannel(), _today())) is None
 
 
-def test_already_sent_quiz_is_not_sent_again(monkeypatch):
+def test_database_error_is_retried(production, sleep):
+    result = (quiz_db.StoredQuiz(QUIZ, None, False), True)
+    with patch("cogs.quiz._claim", side_effect=[sqlite3.OperationalError("locked"), result]):
+        assert asyncio.run(_cog().get_daily_quiz(FakeChannel(), _today())) == QUIZ
+
+
+def test_database_outage_does_not_stop_the_morning_post(production, sleep):
+    with patch("cogs.quiz._claim", side_effect=sqlite3.OperationalError("locked")) as claim:
+        assert asyncio.run(_cog().get_daily_quiz(FakeChannel(), _today())) is None
+    assert claim.call_count == 3
+
+
+def test_already_sent_quiz_is_not_sent_again(production):
     # 投稿には成功したが、記録する前に落ちた場合
-    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "production")
     _save(_today())
-    button = MagicMock(custom_id=f"quiz:{_today()}:0")
-    sent = MagicMock(id=777, components=[MagicMock(children=[button])])
-    sent.author.id = 1
+    channel = FakeChannel(history=[_sent_message(_today())])
 
-    assert _get_daily_quiz(FakeChannel(history=[sent])) is None
-    with quiz_db.connect() as conn:
-        assert quiz_db.get_quiz(conn, _today()).message_id == "777"
+    assert asyncio.run(_cog().get_daily_quiz(channel, _today())) is None
+    assert _message_id(_today()) == "777"
 
 
-def test_daily_quiz_error_does_not_stop_the_morning_post(monkeypatch):
-    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "production")
-    with patch("cogs.quiz._load", side_effect=sqlite3.OperationalError("locked")):
-        assert _get_daily_quiz(FakeChannel()) is None
+def test_quiz_is_still_posted_when_history_cannot_be_read(production):
+    _save(_today())
+    channel = FakeChannel()
+    channel.history = MagicMock(side_effect=RuntimeError("forbidden"))
+
+    assert asyncio.run(_cog().get_daily_quiz(channel, _today())) == QUIZ
+
+
+def _post_daily(cog, channel, times=1):
+    async def scenario():
+        await asyncio.gather(
+            *(cog.post_daily_quiz(channel, _today(), QUIZ) for _ in range(times))
+        )
+
+    asyncio.run(scenario())
+
+
+def test_failed_send_is_retried(sleep):
+    _save(_today())
+    error = RuntimeError("discord down")
+    channel = FakeChannel(send_error=[error, error, MagicMock(id=555)])
+
+    _post_daily(_cog(), channel)
+
+    assert channel.send.await_count == 3
+    assert [call.args[0] for call in sleep.await_args_list] == [5, 10]
+    assert _message_id(_today()) == "555"
+
+
+def test_giving_up_for_now_does_not_raise(sleep):
+    _save(_today())
+    channel = FakeChannel(send_error=RuntimeError("discord down"))
+
+    _post_daily(_cog(), channel)
+
+    assert channel.send.await_count == 4
+    assert _message_id(_today()) is None
+
+
+def test_send_that_actually_succeeded_is_not_repeated(sleep):
+    # 応答はエラーでも、Discord側では投稿できていた場合
+    _save(_today())
+    channel = FakeChannel(history=[_sent_message(_today())], send_error=RuntimeError("timeout"))
+
+    _post_daily(_cog(), channel)
+
+    channel.send.assert_awaited_once()
+    assert _message_id(_today()) == "777"
+
+
+def test_simultaneous_posts_result_in_one_quiz():
+    _save(_today())
+    channel = FakeChannel()
+
+    _post_daily(_cog(), channel, times=3)
+
+    channel.send.assert_awaited_once()
+
+
+def test_recording_failure_does_not_cause_a_second_post(production):
+    _save(_today())
+    cog, channel = _cog(), FakeChannel()
+    with patch("cogs.quiz._mark_posted", side_effect=sqlite3.OperationalError("locked")):
+        _post_daily(cog, channel)
+    assert _message_id(_today()) is None
+
+    # 履歴から見つけられなくても投稿済みと判断し、記録を直す
+    assert asyncio.run(cog.get_daily_quiz(channel, _today())) is None
+    assert _message_id(_today()) == "555"
+    channel.send.assert_awaited_once()
+
+
+def _catch_up(now, cog=None, channel=None):
+    cog = cog or _cog()
+    channel = channel or FakeChannel()
+    cog.bot.get_channel.return_value = channel
+    with patch("cogs.quiz.now_jst", return_value=now):
+        asyncio.run(QuizCog.catch_up.coro(cog))
+    return channel
 
 
 @pytest.mark.parametrize(
-    ("hour", "quiz_date", "models"),
+    ("day", "hour", "minute", "expected"),
     [
-        # 朝の投稿が終わったら、翌日分を上位のモデルだけで作る
-        (8, "2026-12-03", PREFERRED_MODELS),
-        (23, "2026-12-03", PREFERRED_MODELS),
-        # 当日になっても用意できていなければ、すべてのモデルを使う
-        (0, "2026-12-02", None),
-        (5, "2026-12-02", None),
+        (1, 12, 0, 0),  # 開始日より前には出さない
+        (2, 0, 0, 0),
+        (2, 7, 19, 0),
+        (2, 7, 20, 1),
+        (2, 23, 59, 1),  # 夜まで止まっていても、その日のうちに出す
     ],
 )
-def test_next_quiz_is_prepared_in_advance(hour, quiz_date, models):
+def test_missed_quiz_is_posted_later_the_same_day(production, day, hour, minute, expected):
+    channel = _catch_up(datetime(2026, 12, day, hour, minute, tzinfo=JST))
+
+    assert channel.send.await_count == expected
+
+
+def test_catch_up_does_nothing_after_the_quiz_was_posted(production):
+    cog, channel = _cog(), FakeChannel()
+
+    for minute in (20, 30, 40):
+        _catch_up(datetime(2026, 12, 2, 7, minute, tzinfo=JST), cog, channel)
+    # 再起動して、メモリ上の記録がなくなった場合
+    _catch_up(datetime(2026, 12, 2, 7, 50, tzinfo=JST), _cog(), channel)
+
+    channel.send.assert_awaited_once()
+
+
+def test_catch_up_retries_after_an_outage(production, sleep):
     cog = _cog()
-    cog.prepare_quiz = AsyncMock(return_value=QUIZ)
+    down = FakeChannel(send_error=RuntimeError("discord down"))
+    _catch_up(datetime(2026, 12, 2, 7, 20, tzinfo=JST), cog, down)
+    with quiz_db.connect() as conn:
+        first = quiz_db.get_quiz(conn, "2026-12-02").quiz
 
-    with patch("cogs.quiz.now_jst", return_value=datetime(2026, 12, 2, hour, 59, tzinfo=JST)):
-        asyncio.run(QuizCog.prepare_daily_quiz.coro(cog))
+    channel = _catch_up(datetime(2026, 12, 2, 7, 30, tzinfo=JST), cog)
 
-    cog.prepare_quiz.assert_awaited_once_with(quiz_date, models=models, timeout=180)
+    channel.send.assert_awaited_once()
+    with quiz_db.connect() as conn:
+        assert quiz_db.get_quiz(conn, "2026-12-02") == quiz_db.StoredQuiz(first, "555", False)
+
+
+def test_catch_up_waits_for_the_morning_post_but_not_forever(production):
+    cog = _cog()
+    cog.morning_in_progress = True
+
+    waiting = _catch_up(datetime(2026, 12, 2, 7, 50, tzinfo=JST), cog)
+    forced = _catch_up(datetime(2026, 12, 2, 8, 0, tzinfo=JST), cog)
+
+    waiting.send.assert_not_awaited()
+    forced.send.assert_awaited_once()
+
+
+def test_catch_up_error_does_not_stop_the_loop(production):
+    cog = _cog()
+    cog.bot.get_channel.return_value = None
+    cog.bot.fetch_channel = AsyncMock(side_effect=RuntimeError("discord down"))
+
+    with patch("cogs.quiz.now_jst", return_value=datetime(2026, 12, 2, 9, 0, tzinfo=JST)):
+        asyncio.run(QuizCog.catch_up.coro(cog))
+
+    cog.bot.fetch_channel.assert_awaited_once()
+
+
+def _fill_stock(count, results, hour=12):
+    """作り置きが count 問ある状態で、補充を1回実行する。results は作成が成功するかどうか。"""
+    for i in range(count):
+        _save(f"stock-0{i}")
+    create = AsyncMock(side_effect=[QUIZ if ok else None for ok in results])
+    # 同じ時刻でもIDが重ならないよう、呼ばれるたびに時刻を進める
+    times = (datetime(2026, 12, 2, hour, 0, i, tzinfo=JST) for i in range(60))
+    with (
+        patch("cogs.quiz.create_quiz", new=create),
+        patch("cogs.quiz.now_jst", side_effect=lambda: next(times)),
+    ):
+        asyncio.run(QuizCog.fill_stock.coro(_cog()))
+    with quiz_db.connect() as conn:
+        return quiz_db.count_waiting(conn, quiz_db.STOCK_PREFIX), [
+            c.kwargs["models"] for c in create.await_args_list
+        ]
+
+
+def test_empty_stock_is_filled_quickly_with_all_models():
+    stock, models = _fill_stock(0, [True, True, True])
+
+    assert stock == STOCK_LOW
+    assert models == [None] * STOCK_LOW
+
+
+def test_enough_stock_is_filled_slowly_with_better_models():
+    assert _fill_stock(STOCK_LOW, [True]) == (STOCK_LOW + 1, [PREFERRED_MODELS])
+
+
+def test_filling_stops_after_a_failure_until_the_next_hour():
+    assert _fill_stock(0, [True, False]) == (1, [None, None])
+
+
+def test_gemini_is_not_used_while_user_quizzes_are_waiting():
+    _add_user_quiz(1, _user_quiz("投稿"))
+    assert _fill_stock(0, []) == (0, [])
+
+    # 最後の投稿を出題したら、作り置きを再開する
+    _claim(DAY)
+    assert _fill_stock(0, [True, False]) == (1, [None, None])
+
+
+def test_full_stock_costs_nothing():
+    assert _fill_stock(STOCK_TARGET, []) == (STOCK_TARGET, [])
 
 
 @pytest.mark.parametrize("hour", [6, 7])
-def test_quiz_is_not_prepared_around_the_morning_post(hour):
-    cog = _cog()
-    cog.prepare_quiz = AsyncMock(return_value=QUIZ)
-
-    with patch("cogs.quiz.now_jst", return_value=datetime(2026, 12, 2, hour, 0, tzinfo=JST)):
-        asyncio.run(QuizCog.prepare_daily_quiz.coro(cog))
-
-    cog.prepare_quiz.assert_not_awaited()
+def test_stock_is_not_filled_around_the_morning_post(hour):
+    assert _fill_stock(0, [], hour=hour) == (0, [])
 
 
-def test_voided_quiz_is_not_posted(monkeypatch):
-    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "production")
-    _save(_today())
-    with quiz_db.connect() as conn:
-        quiz_db.void_quiz(conn, _today())
+def test_stock_error_does_not_stop_the_loop():
+    with patch("cogs.quiz._count_waiting", side_effect=sqlite3.OperationalError("locked")) as m:
+        _fill_stock(0, [])
 
-    assert _get_daily_quiz(FakeChannel()) is None
-
-
-def test_prepare_error_does_not_stop_the_loop():
-    cog = _cog()
-    cog.prepare_quiz = AsyncMock(side_effect=RuntimeError("db down"))
-
-    with patch("cogs.quiz.now_jst", return_value=datetime(2026, 12, 2, 5, 0, tzinfo=JST)):
-        asyncio.run(QuizCog.prepare_daily_quiz.coro(cog))
-
-    cog.prepare_quiz.assert_awaited_once()
+    m.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -416,11 +739,28 @@ def test_quizpost_can_be_used_repeatedly_without_mixing_answers():
         assert quiz_db.get_stats(conn, 42) == (1, 2)
 
 
+def test_quizpost_uses_user_quizzes_first():
+    quiz = _user_quiz("投稿")
+    _add_user_quiz(1, quiz)
+    channel = FakeChannel()
+    interaction = MagicMock(id=1529875810931052584, channel=channel)
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+
+    with patch("cogs.quiz.create_quiz", new=AsyncMock()) as create:
+        asyncio.run(QuizTest.quizpost.callback(QuizTest(_cog()), interaction))
+
+    create.assert_not_awaited()
+    assert "投稿" in channel.send.await_args.kwargs["embed"].description
+    quiz_date = f"{_today()}-1529875810931052584"
+    assert "正解です" in _press(quiz.correct, quiz_date=quiz_date).kwargs["embed"].title
+
+
 @pytest.mark.parametrize(
     ("environment", "expected"),
     [
-        ("production", {"quizstats", "quizvoid"}),
-        ("takohachi-pr-294", {"quizstats", "quizvoid", "quizpost"}),
+        ("production", {"quizadd", "quizstats", "quizvoid"}),
+        ("takohachi-pr-294", {"quizadd", "quizstats", "quizvoid", "quizpost"}),
     ],
 )
 def test_cog_registers_commands_and_loop(monkeypatch, environment, expected):
@@ -431,8 +771,9 @@ def test_cog_registers_commands_and_loop(monkeypatch, environment, expected):
         await bot.load_extension("cogs.quiz")
         commands = bot.tree.get_commands(guild=discord.Object(id=1))
         assert {c.name for c in commands} == expected
-        is_running = bot.get_cog("Quiz").prepare_daily_quiz.is_running()
-        assert is_running is (environment == "production")
+        cog = bot.get_cog("Quiz")
+        for loop in (cog.fill_stock, cog.catch_up):
+            assert loop.is_running() is (environment == "production")
         await bot.unload_extension("cogs.quiz")
         await bot.close()
 

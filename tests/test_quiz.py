@@ -66,9 +66,12 @@ def _keys(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def find_unsupported():
+def check_facts():
     # Wikipediaとの照らし合わせ(tests/test_fact_check.py で確認)は、既定では合格にする
-    with patch("libs.fact_check.find_unsupported", new=AsyncMock(return_value=[])) as mock:
+    async def check(question, choices, correct, explanation, search_terms):
+        return fact_check.FactCheck([], explanation)
+
+    with patch("libs.fact_check.check", new=AsyncMock(side_effect=check)) as mock:
         yield mock
 
 
@@ -170,10 +173,10 @@ def test_parse_accepts_json_in_code_block():
     assert draft.choices[draft.correct] == "富士山"
 
 
-def test_facts_are_checked_against_wikipedia(find_unsupported):
+def test_facts_are_checked_against_wikipedia(check_facts):
     result = _run(FakeApi(), genre="地理")
 
-    find_unsupported.assert_awaited_once_with(
+    check_facts.assert_awaited_once_with(
         result.question,
         result.choices,
         result.correct,
@@ -182,32 +185,40 @@ def test_facts_are_checked_against_wikipedia(find_unsupported):
     )
 
 
-def test_quiz_contradicting_wikipedia_is_rejected(find_unsupported):
-    find_unsupported.return_value = ["unsupported_claim_1"]
+def test_quiz_contradicting_wikipedia_is_rejected(check_facts):
+    check_facts.side_effect = None
+    check_facts.return_value = fact_check.FactCheck(["contradicted_claim_1"], "")
 
     assert _run(FakeApi(), genre="地理") is None
-    assert find_unsupported.await_count == quiz.MAX_ATTEMPTS
+    assert check_facts.await_count == quiz.MAX_ATTEMPTS
 
 
-def test_wikipedia_outage_stops_without_using_the_quiz(find_unsupported):
-    find_unsupported.side_effect = fact_check.SourceUnavailableError("down")
+def test_only_the_verified_explanation_is_used(check_facts):
+    check_facts.side_effect = None
+    check_facts.return_value = fact_check.FactCheck([], "裏付けられた文。")
+
+    assert _run(FakeApi(), genre="地理").explanation == "裏付けられた文。"
+
+
+def test_wikipedia_outage_stops_without_using_the_quiz(check_facts):
+    check_facts.side_effect = fact_check.SourceUnavailableError("down")
 
     assert _run(FakeApi(), genre="地理") is None
-    find_unsupported.assert_awaited_once()
+    check_facts.assert_awaited_once()
 
 
-def test_wikipedia_is_not_accessed_for_already_rejected_quiz(find_unsupported):
+def test_wikipedia_is_not_accessed_for_already_rejected_quiz(check_facts):
     assert _run(FakeApi(is_wrong=0.9), genre="地理") is None
-    find_unsupported.assert_not_awaited()
+    check_facts.assert_not_awaited()
 
 
 @pytest.mark.parametrize("genre", sorted(quiz.UNSOURCED_GENRES))
-def test_calculation_quiz_must_be_solved_instead(find_unsupported, genre):
+def test_calculation_quiz_must_be_solved_instead(check_facts, genre):
     assert genre in quiz.GENRES
     assert _run(FakeApi(other_answer=0.1), genre=genre) is not None
     # ほかのジャンルなら許す程度の迷いでも、計算や推理の問題では使わない
     assert _run(FakeApi(other_answer=0.5), genre=genre) is None
-    find_unsupported.assert_not_awaited()
+    check_facts.assert_not_awaited()
 
 
 def test_only_the_given_models_are_used():

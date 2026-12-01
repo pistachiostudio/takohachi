@@ -5,7 +5,7 @@ import re
 import discord
 
 from libs import quiz_db
-from libs.quiz import IQ_LEVELS, Quiz
+from libs.quiz import IQ_LEVELS, USER_QUIZ_DIFFICULTY, Quiz
 
 logger = logging.getLogger(__name__)
 
@@ -16,21 +16,19 @@ def custom_id_prefix(quiz_date: str) -> str:
 
 def build_quiz_embed(quiz: Quiz) -> discord.Embed:
     choices = "\n".join(f"**{i}.** {choice}" for i, choice in enumerate(quiz.choices, 1))
+    header = f"**ジャンル:** {quiz.genre}\n"
+    footer = "回答は1人1回だけ。結果は自分にだけ表示されます。"
+    # ユーザーが投稿した問題には、難易度がない。
+    if quiz.difficulty != USER_QUIZ_DIFFICULTY:
+        iq = IQ_LEVELS[quiz.difficulty]
+        header += f"**難易度:** {quiz.difficulty}/10(IQ{iq}レベル)\n"
+        footer += f"\n※IQはお遊びの目安です。(Powered by {quiz.model})"
     embed = discord.Embed(
         color=discord.Color.blue(),
         title="🧠 今日のクイズ",
-        description=(
-            f"**ジャンル:** {quiz.genre}\n"
-            f"**難易度:** {quiz.difficulty}/10(IQ{IQ_LEVELS[quiz.difficulty]}レベル)\n\n"
-            f"### {quiz.question}\n{choices}"
-        ),
+        description=f"{header}\n### {quiz.question}\n{choices}",
     )
-    embed.set_footer(
-        text=(
-            "回答は1人1回だけ。結果は自分にだけ表示されます。\n"
-            f"※IQはお遊びの目安です。(Powered by {quiz.model})"
-        )
-    )
+    embed.set_footer(text=footer)
     return embed
 
 
