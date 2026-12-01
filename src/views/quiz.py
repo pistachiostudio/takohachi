@@ -10,12 +10,40 @@ from libs.quiz import IQ_LEVELS, USER_QUIZ_DIFFICULTY, Quiz
 logger = logging.getLogger(__name__)
 
 
+# Discordで書式になる記号。URLはリンクが壊れないようにそのまま残す。
+# discord.utils.escape_markdown は、行頭の空白のあとに「-」があると「\」が表示されて
+# しまうため使わない。
+_MARKDOWN = re.compile(
+    r"(?P<url>https?://\S+)|(?P<symbol>[\\*_~|`\[])|^(?P<indent>[ \t]*)(?P<mark>[#>+-])",
+    re.MULTILINE,
+)
+
+
+def escape_markdown(text: str) -> str:
+    """「__init__」などの記号が消えないように、書いたとおりに表示される形にする。"""
+
+    def replace(match: re.Match[str]) -> str:
+        if match["url"]:
+            return match["url"]
+        if match["symbol"]:
+            return "\\" + match["symbol"]
+        return match["indent"] + "\\" + match["mark"]
+
+    return _MARKDOWN.sub(replace, text)
+
+
 def custom_id_prefix(quiz_date: str) -> str:
     return f"quiz:{quiz_date}:"
 
 
 def build_quiz_embed(quiz: Quiz) -> discord.Embed:
-    choices = "\n".join(f"**{i}.** {choice}" for i, choice in enumerate(quiz.choices, 1))
+    # 見出しは1行ごとなので、改行した問題文ではすべての行に付ける。
+    question = "\n".join(
+        f"### {line}" for line in escape_markdown(quiz.question).splitlines() if line.strip()
+    )
+    choices = "\n".join(
+        f"**{i}.** {escape_markdown(choice)}" for i, choice in enumerate(quiz.choices, 1)
+    )
     header = f"**ジャンル:** {quiz.genre}\n"
     footer = "回答は1人1回だけ。結果は自分にだけ表示されます。"
     # ユーザーが投稿した問題には、難易度がない。
@@ -27,7 +55,7 @@ def build_quiz_embed(quiz: Quiz) -> discord.Embed:
     embed = discord.Embed(
         color=discord.Color.blue(),
         title="🧠 今日のクイズ",
-        description=f"{header}\n### {quiz.question}\n{choices}",
+        description=f"{header}\n{question}\n{choices}",
     )
     embed.set_footer(text=footer)
     return embed
@@ -37,9 +65,9 @@ def build_result_embed(stored: quiz_db.StoredQuiz, choice: int) -> discord.Embed
     quiz = stored.quiz
     is_correct = choice == quiz.correct
     lines = [
-        f"**あなたの回答:** {choice + 1}. {quiz.choices[choice]}",
-        f"**正解:** {quiz.correct + 1}. {quiz.choices[quiz.correct]}",
-        f"### 📖 解説\n{quiz.explanation}",
+        f"**あなたの回答:** {choice + 1}. {escape_markdown(quiz.choices[choice])}",
+        f"**正解:** {quiz.correct + 1}. {escape_markdown(quiz.choices[quiz.correct])}",
+        f"### 📖 解説\n{escape_markdown(quiz.explanation)}",
     ]
     if stored.voided:
         lines.append("\n※この問題は集計対象外のため、成績には含まれません。")

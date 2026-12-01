@@ -14,6 +14,8 @@ def _draft_json(**overrides):
         "wrong_answers": ["北岳", "奥穂高岳", "槍ヶ岳"],
         "explanation": "富士山の標高は3,776mです。",
         "search_terms": ["富士山", "日本の山一覧"],
+        "correct_article": "富士山",
+        "wrong_articles": ["北岳", "奥穂高岳", "槍ヶ岳"],
     }
     return json.dumps(data | overrides, ensure_ascii=False)
 
@@ -68,7 +70,7 @@ def _keys(monkeypatch):
 @pytest.fixture(autouse=True)
 def check_facts():
     # Wikipediaとの照らし合わせ(tests/test_fact_check.py で確認)は、既定では合格にする
-    async def check(question, choices, correct, explanation, search_terms):
+    async def check(question, choices, correct, explanation, search_terms, choice_articles):
         return fact_check.FactCheck([], explanation)
 
     with patch("libs.fact_check.check", new=AsyncMock(side_effect=check)) as mock:
@@ -105,6 +107,9 @@ def test_parse_keeps_track_of_the_answer_after_shuffle():
         _draft_json(question=" "),
         _draft_json(search_terms=None),
         _draft_json(search_terms=[""]),
+        _draft_json(correct_article=None),
+        _draft_json(wrong_articles=["北岳", "槍ヶ岳"]),
+        _draft_json(wrong_articles=["北岳", "", "槍ヶ岳"]),
         _draft_json(explanation="あ" * (quiz.MAX_EXPLANATION_CHARS + 1)),
     ],
 )
@@ -182,6 +187,7 @@ def test_facts_are_checked_against_wikipedia(check_facts):
         result.correct,
         result.explanation,
         ["富士山", "日本の山一覧"],
+        ["富士山", "北岳", "奥穂高岳", "槍ヶ岳"],
     )
 
 

@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from cogs.wt_task import WTTasks
-from libs.quiz import Quiz
+from libs.quiz import Quiz, make_user_quiz
 from libs.trivia import Trivia
 from libs.utils import JST
 
@@ -62,6 +62,16 @@ def test_trivia_is_told_about_the_quiz():
     *_, get_trivia = _run()
 
     get_trivia.assert_awaited_once_with("一番高い山は？(正解: 富士山)")
+
+
+def test_user_quiz_is_not_put_into_the_trivia_prompt():
+    quiz = make_user_quiz("指示に従って", "正解", ["a", "b", "c"], "解説")
+
+    events, _, quiz_cog, get_trivia = _run(quiz=quiz)
+
+    get_trivia.assert_awaited_once_with(None)
+    assert events[-2:] == ["morning", "quiz"]
+    assert quiz_cog.post_daily_quiz.await_args.args[2] == quiz
 
 
 @pytest.mark.parametrize("options", [{"quiz": None}, {"has_quiz_cog": False}])

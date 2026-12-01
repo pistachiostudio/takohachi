@@ -1,11 +1,11 @@
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
 
 from libs.quiz import USER_QUIZ_LABEL, make_user_quiz
-from views.quiz_submit import STEPS, QuizSubmission, StepModal
+from views.quiz_submit import STEPS, TIMEOUT_SECONDS, QuizSubmission, StepModal
 
 QUESTION, ANSWER, WRONG, EXPLANATION = STEPS
 ANSWERS = {
@@ -169,8 +169,9 @@ def test_input_is_kept_when_saving_fails():
         assert (
             "保存できませんでした" in failed.edit_original_response.await_args.kwargs["content"]
         )
-        # ボタンを消さないので、そのままもう一度押せる
-        assert "view" not in failed.edit_original_response.await_args.kwargs
+        # 保存中に時間切れになっていても、新しいボタンでもう一度押せる
+        assert failed.edit_original_response.await_args.kwargs["view"] is submission.view
+        assert not submission.view.is_finished()
         return await _press(submission, "投稿する")
 
     interaction = _run(scenario)
@@ -264,6 +265,60 @@ def test_cancelled_submission_cannot_be_continued():
     save.assert_not_awaited()
 
 
+def test_success_is_shown_even_if_the_count_is_unknown():
+    async def scenario():
+        submission = await _fill_all(AsyncMock(return_value=None))
+        return await _press(submission, "投稿する")
+
+    content = _run(scenario).edit_original_response.await_args.kwargs["content"]
+    assert "投稿しました" in content
+    assert "出題待ち" not in content
+
+
+def test_pressing_buttons_does_not_extend_the_deadline():
+    # 画面を書き換えられる期限(表示から15分)は、ボタンを押しても延びない
+    async def scenario():
+        with patch("views.quiz_submit.time.monotonic", return_value=1000) as now:
+            submission = await _fill_all(AsyncMock())
+            assert submission.view.timeout == TIMEOUT_SECONDS
+            now.return_value += 600
+            await _press(submission, "問題文を直す")
+            assert submission.view.timeout == TIMEOUT_SECONDS - 600
+
+    _run(scenario)
+
+
+def test_open_form_can_still_be_submitted_after_the_timeout():
+    async def scenario():
+        submission = await _fill_all(AsyncMock())
+        pressed = await _press(submission, "解説を直す")
+        await submission.view.on_timeout()
+
+        modal = pressed.response.send_modal.await_args.args[0]
+        shown = await _fill(modal, ["時間をかけて書いた解説"])
+
+        assert submission.values["explanation"] == ["時間をかけて書いた解説"]
+        assert "投稿しますか" in shown.response.edit_message.await_args.kwargs["content"]
+        assert not submission.view.is_finished()
+
+    _run(scenario)
+
+
+def test_preview_escapes_symbols_and_fits_even_when_they_are_many():
+    submission = QuizSubmission(AsyncMock())
+    assert submission.accept(QUESTION, ["__init__"]) is None
+    assert r"\_\_init\_\_" in submission.build_embed().description
+
+    for step in STEPS:
+        inputs = ["*" * (step.max_chars - i) for i in range(len(step.labels))]
+        if step is ANSWER:
+            inputs = ["_" * step.max_chars]
+        assert submission.accept(step, inputs) is None
+    assert len(submission.build_embed().description) <= 4096
+    # 省略するのは確認用の表示だけで、投稿する内容は変わらない
+    assert submission.build_quiz().explanation == "*" * EXPLANATION.max_chars
+
+
 def test_timeout_tells_the_user_to_start_over():
     async def scenario():
         submission = await _fill_all(AsyncMock())
@@ -273,7 +328,7 @@ def test_timeout_tells_the_user_to_start_over():
 
     submission, view = _run(scenario)
 
-    assert submission.closed
+    assert not submission.closed  # 開いている入力欄からは続けられる
     content = view.interaction.edit_original_response.await_args.kwargs["content"]
     assert "時間切れ" in content
 

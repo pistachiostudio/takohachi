@@ -21,7 +21,13 @@ from libs.quiz import (
     make_user_quiz,
 )
 from libs.utils import JST, now_jst
-from views.quiz import QuizButton, build_quiz_embed, build_quiz_view, build_result_embed
+from views.quiz import (
+    QuizButton,
+    build_quiz_embed,
+    build_quiz_view,
+    build_result_embed,
+    escape_markdown,
+)
 
 DAY = "2026-12-01"
 QUIZ = Quiz("地理", 8, "一番高い山は？", ["北岳", "富士山", "槍ヶ岳", "穂高岳"], 1, "解説文", "m")
@@ -163,6 +169,61 @@ def test_longest_quiz_fits_in_discord_limits():
 
     assert len(build_quiz_embed(quiz).description) <= 4096
     assert len(build_result_embed(stored, 0).description) <= 4096
+
+
+def test_embeds_with_many_symbols_fit_in_discord_limits():
+    quiz = QUIZ._replace(
+        question="*" * MAX_QUESTION_CHARS,
+        choices=["*" * (MAX_CHOICE_CHARS - i) for i in range(4)],
+        explanation="*" * MAX_EXPLANATION_CHARS,
+    )
+    stored = quiz_db.StoredQuiz(quiz, None, True)
+
+    assert len(build_quiz_embed(quiz).description) <= 4096
+    assert len(build_result_embed(stored, 0).description) <= 4096
+    # 1文字ごとに改行しても収まる
+    lines = quiz._replace(question="*\n" * (MAX_QUESTION_CHARS // 2))
+    assert len(build_quiz_embed(lines).description) <= 4096
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("__init__", r"\_\_init\_\_"),
+        ("**kwargs", r"\*\*kwargs"),
+        ("||答え||", r"\|\|答え\|\|"),
+        (r"C:\temp", r"C:\\temp"),
+        ("[名前](https://example.com)", r"\[名前](https://example.com)"),
+        ("-5", r"\-5"),
+        ("  - 項目", r"  \- 項目"),
+        ("1行目\n\n# 3行目", "1行目\n\n\\# 3行目"),
+        # URLと、書式にならない記号はそのまま残す
+        ("https://ja.wikipedia.org/wiki/a_b", "https://ja.wikipedia.org/wiki/a_b"),
+        ("C# と 3-1 の答え", "C# と 3-1 の答え"),
+    ],
+)
+def test_symbols_are_shown_as_written(text, expected):
+    assert escape_markdown(text) == expected
+
+
+def test_symbols_are_escaped_everywhere_in_the_quiz():
+    quiz = QUIZ._replace(
+        question="__q__", choices=["__init__", "init", "*a", "**a"], correct=0, explanation="`x`"
+    )
+    embed = build_quiz_embed(quiz)
+    result = build_result_embed(quiz_db.StoredQuiz(quiz, None, False), 2)
+
+    assert r"### \_\_q\_\_" in embed.description
+    assert r"**1.** \_\_init\_\_" in embed.description
+    assert r"3. \*a" in result.description
+    assert r"1. \_\_init\_\_" in result.description
+    assert r"\`x\`" in result.description
+
+
+def test_every_line_of_the_question_is_a_heading():
+    embed = build_quiz_embed(QUIZ._replace(question="次のうち、\n\n一番高い山は？"))
+
+    assert "### 次のうち、\n### 一番高い山は？\n**1.**" in embed.description
 
 
 def test_result_embed_mentions_voided_quiz():
@@ -362,6 +423,33 @@ def test_retrying_a_submission_does_not_add_it_twice():
     assert _add_user_quiz(1, quiz) == 1
 
 
+def test_retrying_after_an_edit_saves_the_edited_quiz():
+    # 1回目は保存できていたのに失敗と表示され、内容を直してやり直した場合
+    _add_user_quiz(1, _user_quiz("直す前"))
+
+    assert _add_user_quiz(1, _user_quiz("直した後")) == 1
+    assert _claim(DAY) == ("直した後", True)
+
+
+def test_failing_to_count_is_not_a_saving_failure():
+    error = sqlite3.OperationalError("disk I/O error")
+    with patch("libs.quiz_db.count_waiting", side_effect=error):
+        assert _add_user_quiz(1, _user_quiz("投稿")) is None
+
+    assert _claim(DAY) == ("投稿", True)
+
+
+def test_user_quizzes_are_not_used_in_gemini_prompts():
+    _add_user_quiz(1, _user_quiz("出題前の投稿"))
+    _add_user_quiz(2, _user_quiz("出題前の投稿2"))
+    _claim(DAY)
+    _save("2026-12-02")
+
+    with quiz_db.connect() as conn:
+        # 出題前と出題後のどちらの投稿も含まない
+        assert quiz_db.recent_quizzes(conn) == [(QUIZ.genre, QUIZ.question)]
+
+
 def test_author_can_answer_their_own_quiz():
     quiz = _user_quiz("投稿")
     _add_user_quiz(1, quiz)
@@ -437,6 +525,67 @@ def test_quiz_voided_after_posting_is_not_replaced():
         quiz_db.void_quiz(conn, "2026-12-02")
 
     assert _claim("2026-12-02") == ("予備1", False)
+
+
+def test_answered_quiz_is_never_replaced():
+    _claim(DAY)
+    with quiz_db.connect() as conn:
+        quiz_db.record_answer(conn, DAY, 42, 0)
+        quiz_db.void_quiz(conn, DAY)
+
+    assert _claim(DAY) == ("予備1", False)
+
+
+def _void_today():
+    with quiz_db.connect() as conn:
+        quiz_db.void_quiz(conn, _today())
+
+
+def _today_question():
+    with quiz_db.connect() as conn:
+        return quiz_db.get_quiz(conn, _today()).quiz.question
+
+
+def test_voiding_an_unrecorded_post_does_not_change_its_quiz(production):
+    # 投稿できたが記録に失敗し、その間に対象外にした場合
+    _save(_today())
+    cog, channel = _cog(), FakeChannel()
+    with patch("cogs.quiz._mark_posted", side_effect=sqlite3.OperationalError("locked")):
+        _post_daily(cog, channel)
+    _void_today()
+
+    assert asyncio.run(cog.get_daily_quiz(channel, _today())) is None
+    assert _today_question() == QUIZ.question
+    assert _message_id(_today()) == "555"
+
+
+def test_voiding_an_unrecorded_post_is_safe_after_a_restart(production):
+    # 再起動でメモリ上の記録がなくなっても、履歴から投稿済みだと分かる
+    _save(_today())
+    _void_today()
+    channel = FakeChannel(history=[_sent_message(_today())])
+
+    assert asyncio.run(_cog().get_daily_quiz(channel, _today())) is None
+    assert _today_question() == QUIZ.question
+    assert _message_id(_today()) == "777"
+
+
+def test_answered_quiz_is_not_posted_again_without_any_record(production):
+    _save(_today())
+    _press(0, quiz_date=_today())
+    _void_today()
+
+    assert asyncio.run(_cog().get_daily_quiz(FakeChannel(), _today())) is None
+    assert _today_question() == QUIZ.question
+
+
+def test_voided_quiz_that_was_never_posted_is_replaced(production):
+    _save(_today())
+    _void_today()
+
+    quiz = asyncio.run(_cog().get_daily_quiz(FakeChannel(), _today()))
+
+    assert quiz.model == "予備の問題"
 
 
 def test_stock_is_not_listed_in_results():
@@ -760,6 +909,42 @@ def test_quizpost_uses_user_quizzes_first():
     assert "投稿" in channel.send.await_args.kwargs["embed"].description
     quiz_date = f"{_today()}-1529875810931052584"
     assert "正解です" in _press(quiz.correct, quiz_date=quiz_date).kwargs["embed"].title
+
+
+def _failed_quizpost(error, history=()):
+    """投稿された問題を /quizpost で出そうとして失敗させ、出題待ちに残った数を返す。"""
+    _add_user_quiz(1, _user_quiz("投稿"))
+    channel = FakeChannel(history=history, send_error=error)
+    interaction = MagicMock(id=1529875810931052584, channel=channel)
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+
+    with pytest.raises(type(error)):
+        asyncio.run(QuizTest.quizpost.callback(QuizTest(_cog()), interaction))
+    with quiz_db.connect() as conn:
+        return quiz_db.count_waiting(conn, quiz_db.USER_PREFIX)
+
+
+def test_user_quiz_is_kept_when_quizpost_cannot_send_it():
+    forbidden = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "no permission")
+
+    assert _failed_quizpost(forbidden) == 1
+    assert _claim(DAY) == ("投稿", True)
+
+
+def test_user_quiz_is_kept_when_it_is_not_in_the_history():
+    assert _failed_quizpost(RuntimeError("discord down")) == 1
+
+
+def test_user_quiz_is_not_put_back_when_it_was_actually_posted():
+    sent = _sent_message(f"{_today()}-1529875810931052584")
+
+    assert _failed_quizpost(RuntimeError("timeout"), history=[sent]) == 0
+
+
+def test_user_quiz_is_not_put_back_when_unsure():
+    with patch.object(QuizCog, "_find_posted", side_effect=RuntimeError("no history")):
+        assert _failed_quizpost(RuntimeError("timeout")) == 0
 
 
 @pytest.mark.parametrize(

@@ -68,20 +68,35 @@ def _claim(quiz_date: str) -> tuple[quiz_db.StoredQuiz, bool]:
         return quiz_db.claim_daily_quiz(conn, quiz_date, get_fallback_quizzes())
 
 
-def _claim_user_quiz(quiz_date: str) -> QuizData | None:
+def _load_daily(quiz_date: str) -> tuple[quiz_db.StoredQuiz | None, bool]:
+    """その日の問題(まだ決まっていなければNone)と、回答した人がいるかを返す。"""
+    with quiz_db.connect() as conn:
+        return quiz_db.get_quiz(conn, quiz_date), quiz_db.has_answers(conn, quiz_date)
+
+
+def _claim_user_quiz(quiz_date: str) -> tuple[QuizData, str] | None:
     with quiz_db.connect() as conn:
         return quiz_db.claim_user_quiz(conn, quiz_date)
 
 
-def _add_user_quiz(submission_id: int, quiz: QuizData) -> int:
-    """投稿された問題を保存し、出題待ちの投稿の数を返す。"""
+def _release(quiz_date: str, waiting_id: str) -> None:
     with quiz_db.connect() as conn:
+        quiz_db.release_quiz(conn, quiz_date, waiting_id)
+
+
+def _add_user_quiz(submission_id: int, quiz: QuizData) -> int | None:
+    """投稿された問題を保存し、出題待ちの投稿の数を返す。
+
+    同じ投稿をやり直した場合は、二重に登録せず、新しい内容に置き換える。
+    保存できていれば、数を調べられなくても失敗にはせず、Noneを返す。
+    """
+    with quiz_db.connect() as conn:
+        quiz_db.save_user_quiz(conn, f"{quiz_db.USER_PREFIX}{submission_id}", quiz)
         try:
-            quiz_db.save_quiz(conn, f"{quiz_db.USER_PREFIX}{submission_id}", quiz)
-        except sqlite3.IntegrityError:
-            # 前回は保存だけ成功していた場合。同じ問題を二重に登録しない。
-            logger.info("User quiz %d was already saved", submission_id)
-        return quiz_db.count_waiting(conn, quiz_db.USER_PREFIX)
+            return quiz_db.count_waiting(conn, quiz_db.USER_PREFIX)
+        except sqlite3.Error:
+            logger.exception("Failed to count the waiting user quizzes")
+            return None
 
 
 def _count_waiting(prefix: str) -> int:
@@ -203,17 +218,24 @@ class Quiz(commands.Cog):
             return None
         for delay in [*CLAIM_RETRY_DELAYS, None]:
             try:
+                # 投稿済みなのに記録できていないことがある。対象外にした問題を差し替えると、
+                # 投稿済みのボタンが別の問題につながるので、問題を選ぶ前に確認する。
+                stored, answered = await asyncio.to_thread(_load_daily, quiz_date)
+                if stored and (
+                    stored.message_id or answered or await self._is_posted(channel, quiz_date)
+                ):
+                    return None
                 stored, is_new = await asyncio.to_thread(_claim, quiz_date)
             except Exception:
                 logger.exception("Failed to get daily quiz")
                 if delay is not None:
                     await asyncio.sleep(delay)
                 continue
-            if stored.message_id:
+            # 確認している間に投稿された場合(対象外のまま差し替えられないのは、回答がある場合)
+            if stored.message_id or stored.voided:
                 return None
-            # 前に決めた問題なら、投稿の直後に落ちて記録できていない可能性がある。
-            if not is_new and await self._is_posted(channel, quiz_date):
-                return None
+            if is_new:
+                logger.info("Daily quiz (%s): chose %s", quiz_date, stored.quiz.model)
             return stored.quiz
         return None
 
@@ -315,7 +337,7 @@ class Quiz(commands.Cog):
     )
     async def quizadd(self, interaction: discord.Interaction):
         # コマンドのIDを使うので、保存をやり直しても同じ投稿だと分かる。
-        async def save(quiz: QuizData) -> int:
+        async def save(quiz: QuizData) -> int | None:
             return await asyncio.to_thread(_add_user_quiz, interaction.id, quiz)
 
         await QuizSubmission(save).start(interaction)
@@ -366,6 +388,36 @@ class QuizTest(commands.Cog):
     def __init__(self, quiz: Quiz):
         self.quiz = quiz
 
+    async def _send(
+        self,
+        channel: discord.abc.Messageable,
+        quiz_date: str,
+        quiz: QuizData,
+        waiting_id: str | None,
+    ) -> None:
+        """クイズを投稿する。失敗したら、みんなの投稿(waiting_id がある問題)は出題待ちに戻す。"""
+        try:
+            await self.quiz.send_quiz(channel, quiz_date, quiz)
+        except Exception as e:
+            if waiting_id and await self._was_not_posted(channel, quiz_date, e):
+                await asyncio.to_thread(_release, quiz_date, waiting_id)
+            raise
+
+    async def _was_not_posted(
+        self, channel: discord.abc.Messageable, quiz_date: str, error: Exception
+    ) -> bool:
+        """投稿できていないと確実に分かる場合だけTrueを返す。
+
+        投稿できていた問題を出題待ちに戻すと、そのボタンが使えなくなるため。
+        """
+        if isinstance(error, (discord.Forbidden, discord.NotFound)):
+            return True
+        try:
+            return await self.quiz._find_posted(channel, quiz_date) is None
+        except Exception:
+            logger.exception("Failed to look for the posted quiz")
+            return False
+
     @app_commands.command(
         name="quizpost",
         description="[admin][テスト用]新しいクイズをこのチャンネルに投稿します。何度でも使えます。",
@@ -377,16 +429,18 @@ class QuizTest(commands.Cog):
         # 実行ごとに違うIDを付けて別の問題として保存し、前のクイズのボタンや回答と混ざらないようにする。
         quiz_date = f"{now_jst().date().isoformat()}-{interaction.id}"
         # 本番と同じく、ユーザーが投稿した問題を優先する。
-        quiz = await asyncio.to_thread(_claim_user_quiz, quiz_date)
-        if quiz is None:
-            quiz = await self.quiz.prepare_quiz(quiz_date)
+        claimed = await asyncio.to_thread(_claim_user_quiz, quiz_date)
+        if claimed:
+            quiz, waiting_id = claimed
+        else:
+            quiz, waiting_id = await self.quiz.prepare_quiz(quiz_date), None
         if quiz is None:
             result = (
                 ":warning: 今回作った問題は、どれも確認に合格しませんでした。詳しくはログを確認して"
                 "ください。(本番では、作り置きか予備の問題を出すので休みにはなりません)"
             )
         else:
-            await self.quiz.send_quiz(interaction.channel, quiz_date, quiz)
+            await self._send(interaction.channel, quiz_date, quiz, waiting_id)
             result = "クイズを投稿しました。"
         await interaction.followup.send(result, ephemeral=True)
 

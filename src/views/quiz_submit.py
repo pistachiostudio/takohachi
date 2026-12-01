@@ -5,6 +5,7 @@ Discordでは入力欄を送信した直後に次の入力欄を開けないた�
 """
 
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import NamedTuple
 
@@ -18,15 +19,21 @@ from libs.quiz import (
     has_duplicates,
     make_user_quiz,
 )
+from views.quiz import escape_markdown
 
 logger = logging.getLogger(__name__)
 
-# 操作がないときに終了するまでの秒数。Discordでは、最後の操作から15分を過ぎると
-# 本人にだけ見えるメッセージを書き換えられなくなるため、それより短くする。
+# 画面を表示してから、ボタンを使えなくするまでの秒数。Discordでは、表示から15分を
+# 過ぎると案内に書き換えられなくなるため、それより短くする。
+# 開いている入力欄は、開いてからこの秒数まで送信できる。
 TIMEOUT_SECONDS = 14 * 60
 
-# 投稿を保存して、出題待ちの投稿の数を返す処理。失敗したら、同じ投稿でもう一度呼ばれる。
-SaveQuiz = Callable[[Quiz], Awaitable[int]]
+# Discordの埋め込みの説明文の上限
+MAX_EMBED_CHARS = 4096
+
+# 投稿を保存して、出題待ちの投稿の数(分からなければNone)を返す処理。
+# 失敗したら、同じ投稿でもう一度呼ばれる(その前に内容を直していることもある)。
+SaveQuiz = Callable[[Quiz], Awaitable[int | None]]
 
 
 class Step(NamedTuple):
@@ -119,8 +126,13 @@ class QuizSubmission:
         lines = []
         for step in STEPS:
             if step.key in self.values:
-                lines.append(f"**{step.name}:** {' / '.join(self.values[step.key])}")
-        return discord.Embed(color=discord.Color.blue(), description="\n".join(lines) or None)
+                text = escape_markdown(" / ".join(self.values[step.key]))
+                lines.append(f"**{step.name}:** {text}")
+        description = "\n".join(lines)
+        # 記号が多いとエスケープで長くなる。確認用の表示だけを省略し、投稿内容は変えない。
+        if len(description) > MAX_EMBED_CHARS:
+            description = description[: MAX_EMBED_CHARS - 1] + "…"
+        return discord.Embed(color=discord.Color.blue(), description=description or None)
 
     async def start(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(StepModal(self, STEPS[0]))
@@ -159,18 +171,23 @@ class QuizSubmission:
         except Exception:
             logger.exception("Failed to save the submitted quiz")
             self.closed = False
+            # 保存中に時間切れになっていても押せるように、ボタンを作り直す。
+            self.view.stop()
+            self.view = SubmissionView(self, interaction)
             await interaction.edit_original_response(
                 content=(
                     ":warning: 保存できませんでした。入力した内容は残っているので、"
                     "少し待ってからもう一度「投稿する」を押してください。"
-                )
+                ),
+                view=self.view,
             )
             return
         self.view.stop()
+        waiting = "" if count is None else f"(出題待ち: {count}問)"
         await interaction.edit_original_response(
             content=(
                 "✅ **問題を投稿しました！**\n"
-                f"投稿された問題は、古い順に1日1問ずつ出題します。(出題待ち: {count}問)"
+                f"投稿された問題は、古い順に1日1問ずつ出題します。{waiting}"
             ),
             view=None,
         )
@@ -223,6 +240,7 @@ class SubmissionView(discord.ui.View):
         super().__init__(timeout=TIMEOUT_SECONDS)
         self.submission = submission
         self.interaction = interaction
+        self.deadline = time.monotonic() + TIMEOUT_SECONDS
 
         step = submission.next_step()
         if step:
@@ -249,16 +267,22 @@ class SubmissionView(discord.ui.View):
         return callback
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 通常は、ボタンを押すと制限時間が延びる。画面を書き換えられる期限(表示から15分)は
+        # 延びないので、残り時間を設定し直して、制限時間も延びないようにする。
+        self.timeout = max(self.deadline - time.monotonic(), 1)
         return not await self.submission.reject_if_closed(interaction)
 
     async def on_timeout(self) -> None:
         # 保存中や終了後の表示は書き換えない。
         if self.submission.closed:
             return
-        self.submission.closed = True
+        # 入力中の内容が失われないように、開いている入力欄からは続けられるようにしておく。
         try:
             await self.interaction.edit_original_response(
-                content="時間切れになりました。もう一度 `/quizadd` からやり直してください。",
+                content=(
+                    "時間切れになりました。入力欄を開いている場合は、そのまま送信すれば"
+                    "続けられます。閉じた場合は、もう一度 `/quizadd` からやり直してください。"
+                ),
                 view=None,
             )
         except discord.HTTPException:

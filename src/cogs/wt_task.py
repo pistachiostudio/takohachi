@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import discord
 from discord.ext import commands, tasks
 
+from libs.quiz import USER_QUIZ_DIFFICULTY
 from libs.trivia import format_trivia_section, get_trivia
 from libs.utils import get_stock_price, get_weather, get_what_today, now_jst
 
@@ -82,8 +83,11 @@ class WTTasks(commands.Cog):
             what_today = await asyncio.to_thread(get_what_today, today.month, today.day)
             weathers = [await asyncio.to_thread(get_weather, code) for code in WEATHER_CITY_CODES]
             # Geminiで雑学を生成し、Gemini Decisionで検証して取得。
-            # 雑学でクイズの答えが分からないように、クイズの問題と正解も渡す。
-            quiz_text = f"{quiz.question}(正解: {quiz.choices[quiz.correct]})" if quiz else None
+            # 雑学でクイズの答えが分からないように、クイズの問題と正解も渡す。ただし、自由に
+            # 書けるユーザーの投稿は、Geminiへの指示として扱われないように渡さない。
+            quiz_text = None
+            if quiz and quiz.difficulty != USER_QUIZ_DIFFICULTY:
+                quiz_text = f"{quiz.question}(正解: {quiz.choices[quiz.correct]})"
             trivia_section = format_trivia_section(await get_trivia(quiz_text))
 
             embed = discord.Embed(

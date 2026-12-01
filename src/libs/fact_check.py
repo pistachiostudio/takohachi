@@ -9,7 +9,7 @@ import re
 from typing import NamedTuple
 
 from libs import gemini_decision
-from libs.http_client import HTTPClient
+from libs.http_client import APIError, HTTPClient
 from libs.utils import USER_AGENT
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,10 @@ MAX_ARTICLES = 8
 MAX_ARTICLE_CHARS = 20_000
 # 検索したときに、曖昧さ回避ページを飛ばして調べる件数
 SEARCH_LIMIT = 3
+# 検索語の文字数の上限。Wikipediaの検索は、300文字を超えるとエラーになる。
+MAX_SEARCH_CHARS = 300
+# 記事名の長さの上限(UTF-8のバイト数)。これより長い記事はない。
+MAX_TITLE_BYTES = 255
 # Wikimediaのルールに合わせ、1件ずつ間隔を空けて取得する(1秒以上かかった場合は5秒待つ決まり)。
 REQUEST_INTERVAL_SECONDS = 5
 # 正解と解説の各文は、「資料で裏付けられる」確率がこの値以上のときだけ使う。
@@ -33,6 +37,21 @@ OTHER_ANSWER_THRESHOLD = 0.3
 # 記事名に使えない文字(「|」は、APIでは記事名の区切りになる)
 INVALID_TITLE_CHARS = re.compile(r"[|#<>\[\]{}]")
 DISAMBIGUATION_TEMPLATE = re.compile(r"\{\{\s*(aimai|曖昧さ回避|disambig)", re.IGNORECASE)
+
+# Wikipedia全体が使えないことを示すエラー。これ以外は、その問い合わせだけの問題とみなす。
+UNAVAILABLE_ERRORS = {"maxlag", "ratelimited", "readonly"}
+UNAVAILABLE_ERROR_PREFIX = "internal_api_error"
+# その問い合わせの内容が原因のHTTPエラー(不正なリクエスト、URLが長すぎる)
+BAD_REQUEST_STATUSES = {400, 414}
+
+SENTENCE_ENDS = "。！？!?"
+OPEN_BRACKETS = "「『（(【〈《［[“"
+CLOSE_BRACKETS = "」』）)】〉》］]”"
+# 「モーニング娘。は」のように、記号のあとも文が続いているとみなす文字。
+# 「はじめに」なども当てはまるが、まとめて確認するだけなので、確認が甘くはならない。
+SENTENCE_CONTINUES = re.compile(
+    r"\s*(?:[、・，]|は|が|を|に|の|と|で|も|や|へ|から|まで|より|という)"
+)
 
 VERDICTS = {
     "supported": (
@@ -54,11 +73,39 @@ class FactCheck(NamedTuple):
 
 
 def split_sentences(text: str) -> list[str]:
-    return [s.strip() for s in re.split(r"(?<=[。！？!?])|\n", text) if s.strip()]
+    """文章を1文ずつに分ける。
+
+    「ラブライブ!」「モーニング娘。」のような名前の途中で分けると、解説が途中で切れて
+    しまう。かっこの中と、文が続いていそうな位置では分けない(迷う場合はまとめる)。
+    """
+    sentences = []
+    for line in text.splitlines():
+        start = depth = 0
+        for i, char in enumerate(line):
+            if char in OPEN_BRACKETS:
+                depth += 1
+            elif char in CLOSE_BRACKETS:
+                depth = max(depth - 1, 0)
+            elif char in SENTENCE_ENDS and depth == 0:
+                # 「！？」のように記号が続く場合は、最後の記号のあとで分ける。
+                end = i + 1
+                if line[end : end + 1] in (*SENTENCE_ENDS, *CLOSE_BRACKETS):
+                    continue
+                # 「3!=6」のような、半角の記号のすぐあとに英数字や記号が続く場合
+                is_symbol = char in "!?" and "!" <= line[end : end + 1] <= "~"
+                if not is_symbol and not SENTENCE_CONTINUES.match(line, end):
+                    sentences.append(line[start:end])
+                    start = end
+        sentences.append(line[start:])
+    return [s.strip() for s in sentences if s.strip()]
 
 
 async def _query(**params) -> dict:
-    """Wikipediaに問い合わせ、応答の query を返す(何も見つからなければ空)。"""
+    """Wikipediaに問い合わせ、応答の query を返す。
+
+    何も見つからない場合と、その問い合わせだけがエラーになった場合は、空を返す。
+    Wikipedia自体が使えない場合は SourceUnavailableError を出す。
+    """
     await asyncio.sleep(REQUEST_INTERVAL_SECONDS)
     try:
         res = await HTTPClient().get(
@@ -78,9 +125,16 @@ async def _query(**params) -> dict:
             headers={"User-Agent": USER_AGENT},
         )
     except Exception as e:
+        if isinstance(e, APIError) and e.status_code in BAD_REQUEST_STATUSES:
+            logger.warning("Fact check: Wikipedia rejected the request: %s", e)
+            return {}
         raise SourceUnavailableError(f"Wikipediaに接続できません: {e}") from e
-    if "error" in res:
-        raise SourceUnavailableError(f"Wikipediaがエラーを返しました: {res['error']}")
+    if error := res.get("error"):
+        code = error.get("code", "")
+        if code in UNAVAILABLE_ERRORS or code.startswith(UNAVAILABLE_ERROR_PREFIX):
+            raise SourceUnavailableError(f"Wikipediaがエラーを返しました: {error}")
+        logger.warning("Fact check: Wikipedia returned an error: %s", error)
+        return {}
     return res.get("query", {})
 
 
@@ -97,7 +151,11 @@ def _article_text(page: dict) -> str | None:
 
 async def _fetch_by_title(titles: list[str]) -> dict[str, tuple[str, str]]:
     """記事名が一致する記事(転送先を含む)をまとめて取得し、{指定した名前: (記事名, 本文)} を返す。"""
-    valid = [title for title in titles if not INVALID_TITLE_CHARS.search(title)]
+    valid = [
+        title
+        for title in titles
+        if not INVALID_TITLE_CHARS.search(title) and len(title.encode()) <= MAX_TITLE_BYTES
+    ]
     if not valid:
         return {}
     query = await _query(titles="|".join(valid), redirects=1)
@@ -120,7 +178,10 @@ async def _fetch_by_title(titles: list[str]) -> dict[str, tuple[str, str]]:
 async def _search(text: str) -> tuple[str, str] | None:
     """検索で最も近い記事の (記事名, 本文) を返す。曖昧さ回避ページは飛ばす。"""
     query = await _query(
-        generator="search", gsrsearch=text, gsrnamespace=0, gsrlimit=SEARCH_LIMIT
+        generator="search",
+        gsrsearch=text[:MAX_SEARCH_CHARS],
+        gsrnamespace=0,
+        gsrlimit=SEARCH_LIMIT,
     )
     for page in sorted(query.get("pages", []), key=lambda page: page.get("index", 0)):
         content = _article_text(page)
@@ -129,13 +190,14 @@ async def _search(text: str) -> tuple[str, str] | None:
     return None
 
 
-async def fetch_articles(search_terms: list[str], choices: list[str]) -> dict[str, str]:
+async def fetch_articles(search_terms: list[str], choice_articles: list[str]) -> dict[str, str]:
     """記事を取得し、{記事名: 本文(wikitext)} を返す。
 
-    まず記事名として探し、なければ検索する。「ヘラ」のように同じ名前のものが複数ある
-    選択肢で別の記事を取らないように、検索では問題の話題(search_terms)も加える。
+    「ジャガー」(動物と車)のように同じ名前の別の記事を取らないように、選択肢の言葉では
+    なく、選択肢ごとの正式な記事名(choice_articles。正解が先頭)で探す。
+    見つからなければ、問題の話題(search_terms)も加えて検索する。
     """
-    names = list(dict.fromkeys([*search_terms, *choices]))[:MAX_ARTICLES]
+    names = list(dict.fromkeys([*choice_articles, *search_terms]))[:MAX_ARTICLES]
     found = await _fetch_by_title(names)
 
     articles: dict[str, str] = {}
@@ -153,7 +215,12 @@ async def fetch_articles(search_terms: list[str], choices: list[str]) -> dict[st
 
 
 async def check(
-    question: str, choices: list[str], correct: int, explanation: str, search_terms: list[str]
+    question: str,
+    choices: list[str],
+    correct: int,
+    explanation: str,
+    search_terms: list[str],
+    choice_articles: list[str],
 ) -> FactCheck:
     """正解と解説を記事と照らし合わせる。
 
@@ -163,7 +230,7 @@ async def check(
     """
     # 解説は不正解の選択肢にも触れることがあるため、4つの選択肢の記事もすべて調べる。
     answer = choices[correct]
-    articles = await fetch_articles(search_terms, [answer, *choices])
+    articles = await fetch_articles(search_terms, choice_articles)
     if not articles:
         logger.warning("Fact check: no articles found")
         return FactCheck(["no_source"], explanation)

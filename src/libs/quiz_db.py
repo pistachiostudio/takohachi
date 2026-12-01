@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing
 from typing import NamedTuple
 
-from libs.quiz import Quiz
+from libs.quiz import USER_QUIZ_LABEL, Quiz
 
 DB_PATH = "/data/takohachi.db"
 
@@ -100,6 +100,13 @@ def save_quiz(conn: sqlite3.Connection, quiz_date: str, quiz: Quiz) -> None:
         _insert_quiz(conn, quiz_date, quiz)
 
 
+def save_user_quiz(conn: sqlite3.Connection, quiz_id: str, quiz: Quiz) -> None:
+    """投稿された問題を保存する。同じIDの問題が出題待ちなら、新しい内容に置き換える。"""
+    with conn:
+        conn.execute("delete from quizzes where quiz_date = ?", (quiz_id,))
+        _insert_quiz(conn, quiz_id, quiz)
+
+
 def _insert_quiz(conn: sqlite3.Connection, quiz_date: str, quiz: Quiz) -> None:
     conn.execute(
         "insert into quizzes (quiz_date, genre, difficulty, question, choices, correct, "
@@ -124,22 +131,46 @@ def count_waiting(conn: sqlite3.Connection, prefix: str) -> int:
     ).fetchone()[0]
 
 
-def _take_oldest(conn: sqlite3.Connection, quiz_date: str, prefix: str) -> bool:
-    """出題待ちで一番古い問題を、quiz_date の問題にする。出題待ちがなければFalse。"""
-    cur = conn.execute(
-        "update quizzes set quiz_date = ? "
-        "where quiz_date = (select min(quiz_date) from quizzes where quiz_date like ?)",
-        (quiz_date, prefix + "%"),
+def has_answers(conn: sqlite3.Connection, quiz_date: str) -> bool:
+    """回答した人がいるか。いれば、投稿の記録がなくても投稿済みだと分かる。"""
+    return bool(
+        conn.execute(
+            "select exists(select 1 from quiz_answers where quiz_date = ?)", (quiz_date,)
+        ).fetchone()[0]
     )
-    return bool(cur.rowcount)
 
 
-def claim_user_quiz(conn: sqlite3.Connection, quiz_date: str) -> Quiz | None:
-    """投稿された問題のうち一番古いものを quiz_date の問題にして返す。なければNone。"""
+def _rename(conn: sqlite3.Connection, old_id: str, new_id: str) -> None:
+    conn.execute("update quizzes set quiz_date = ? where quiz_date = ?", (new_id, old_id))
+
+
+def _take_oldest(conn: sqlite3.Connection, quiz_date: str, prefix: str) -> str | None:
+    """出題待ちで一番古い問題を quiz_date の問題にし、元のIDを返す。なければNone。"""
+    waiting_id = conn.execute(
+        "select min(quiz_date) from quizzes where quiz_date like ?", (prefix + "%",)
+    ).fetchone()[0]
+    if waiting_id is not None:
+        _rename(conn, waiting_id, quiz_date)
+    return waiting_id
+
+
+def claim_user_quiz(conn: sqlite3.Connection, quiz_date: str) -> tuple[Quiz, str] | None:
+    """投稿された問題のうち一番古いものを quiz_date の問題にする。
+
+    (問題, 出題待ちのときのID) を返す。投稿がなければNone。
+    """
     with conn:
-        if not _take_oldest(conn, quiz_date, USER_PREFIX):
+        conn.execute("begin immediate")
+        waiting_id = _take_oldest(conn, quiz_date, USER_PREFIX)
+        if waiting_id is None:
             return None
-    return get_quiz(conn, quiz_date).quiz
+        return get_quiz(conn, quiz_date).quiz, waiting_id
+
+
+def release_quiz(conn: sqlite3.Connection, quiz_date: str, waiting_id: str) -> None:
+    """投稿できなかった問題を、出題待ちに戻す。"""
+    with conn:
+        _rename(conn, quiz_date, waiting_id)
 
 
 def claim_daily_quiz(
@@ -155,7 +186,8 @@ def claim_daily_quiz(
         # 確認してから書き換えるまでの間に、ほかの処理が同じ問題を使わないようにする。
         conn.execute("begin immediate")
         stored = get_quiz(conn, quiz_date)
-        if stored and (stored.message_id or not stored.voided):
+        # 回答があれば投稿済みなので、差し替えない(ボタンが別の問題につながってしまう)。
+        if stored and (stored.message_id or not stored.voided or has_answers(conn, quiz_date)):
             return stored, False
         if stored:
             # 投稿前に対象外にした問題は、記録を残したまま別の問題に差し替える。
@@ -184,9 +216,13 @@ def mark_posted(conn: sqlite3.Connection, quiz_date: str, message_id: int) -> No
 
 
 def recent_quizzes(conn: sqlite3.Connection, limit: int = 30) -> list[tuple[str, str]]:
-    """最近の問題の (ジャンル, 問題文) を新しい順に返す。"""
+    """最近の問題の (ジャンル, 問題文) を新しい順に返す。
+
+    Geminiへの指示に入れるので、自由に書けるユーザーの投稿は含めない。
+    """
     return conn.execute(
-        "select genre, question from quizzes order by quiz_date desc limit ?", (limit,)
+        "select genre, question from quizzes where genre != ? order by quiz_date desc limit ?",
+        (USER_QUIZ_LABEL, limit),
     ).fetchall()
 
 

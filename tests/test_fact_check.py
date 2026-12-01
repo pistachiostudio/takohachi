@@ -9,6 +9,7 @@ from libs.utils import USER_AGENT
 
 QUESTION = "日本の新幹線で、営業運転の最高速度が最も速い車両は？"
 CHOICES = ["E7系", "800系", "E5系", "N700S"]
+ARTICLES = ["新幹線E5系電車", "新幹線E7系電車", "新幹線800系電車", "新幹線N700S系電車"]
 REASON = "E5系は最高320km/hで走ります。"
 DETAIL = "N700Sは山陽新幹線で最高285km/hです。"
 
@@ -86,7 +87,9 @@ def _check(explanation=REASON + DETAIL, verdicts=(), other_answer=0.01, articles
         patch("libs.fact_check.fetch_articles", new=fetch),
         patch("libs.fact_check.gemini_decision.decide", new=decide_mock),
     ):
-        result = asyncio.run(fact_check.check(QUESTION, CHOICES, 2, explanation, ["新幹線"]))
+        result = asyncio.run(
+            fact_check.check(QUESTION, CHOICES, 2, explanation, ["新幹線"], ARTICLES)
+        )
     return result, fetch, decide_mock
 
 
@@ -100,7 +103,8 @@ def test_exact_titles_are_fetched_in_one_request():
     articles, _ = _fetch(wikipedia, names[:2], ["枕草子", *names[2:]])
 
     assert articles == {name: f"{name}の記事" for name in names}
-    assert wikipedia.titles == [names]
+    # 選択肢の記事を先に調べる(1回の取得にまとめる)
+    assert wikipedia.titles == [["枕草子", "土佐日記", "徒然草", "清少納言"]]
     assert wikipedia.searched == []
 
 
@@ -144,7 +148,7 @@ def test_search_falls_back_to_the_name_alone():
     articles, _ = _fetch(wikipedia, ["植物"], ["光合成の仕組み"])
 
     assert articles == {"光合成": "本文"}
-    assert wikipedia.searched == ["植物", "光合成の仕組み 植物", "光合成の仕組み"]
+    assert wikipedia.searched == ["光合成の仕組み 植物", "光合成の仕組み", "植物"]
 
 
 def test_names_that_cannot_be_titles_are_only_searched():
@@ -186,7 +190,13 @@ def test_number_and_length_of_articles_are_limited():
 
 @pytest.mark.parametrize(
     "response",
-    [APIError("too many requests", status_code=429), [{"error": {"code": "maxlag"}}]],
+    [
+        APIError("too many requests", status_code=429),
+        APIError("timeout"),
+        [{"error": {"code": "maxlag"}}],
+        [{"error": {"code": "ratelimited"}}],
+        [{"error": {"code": "internal_api_error_DBQueryError"}}],
+    ],
 )
 def test_wikipedia_failure_is_reported_as_unavailable(response):
     with (
@@ -195,6 +205,35 @@ def test_wikipedia_failure_is_reported_as_unavailable(response):
         pytest.raises(fact_check.SourceUnavailableError),
     ):
         asyncio.run(fact_check.fetch_articles([], ["富士山"]))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"error": {"code": "cirrussearch-query-too-long"}},
+        APIError("bad request", status_code=400),
+        APIError("uri too long", status_code=414),
+    ],
+)
+def test_error_of_one_request_is_not_treated_as_an_outage(error):
+    found = {"query": {"pages": [_page("富士山")]}}
+    # 記事名での取得だけがエラーになっても、検索で続ける
+    with (
+        patch("libs.fact_check.HTTPClient.get", new=AsyncMock(side_effect=[error, found])),
+        patch("libs.fact_check.asyncio.sleep", new=AsyncMock()),
+    ):
+        articles = asyncio.run(fact_check.fetch_articles([], ["富士山"]))
+
+    assert articles == {"富士山": "本文"}
+
+
+def test_long_names_stay_within_wikipedia_limits():
+    wikipedia = FakeWikipedia()
+
+    _fetch(wikipedia, ["い" * 150], ["あ" * 150])
+
+    assert wikipedia.titles == []  # 記事名としては長すぎるので、検索だけをする
+    assert max(len(text) for text in wikipedia.searched) == fact_check.MAX_SEARCH_CHARS
 
 
 # --- 照らし合わせ ---
@@ -210,12 +249,32 @@ def test_sentences_are_split_without_breaking_numbers():
     ]
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "『ラブライブ!』は作品です。2文目です。",
+            ["『ラブライブ!』は作品です。", "2文目です。"],
+        ),
+        ("モーニング娘。は歌手です。2文目。", ["モーニング娘。は歌手です。", "2文目。"]),
+        ("けいおん!の作者です。次です。", ["けいおん!の作者です。", "次です。"]),
+        ("「行く。」と言った。次の文。", ["「行く。」と言った。", "次の文。"]),
+        ("3!=6です。N700Sは速い。", ["3!=6です。", "N700Sは速い。"]),
+        ("本当ですか！？そうです。", ["本当ですか！？", "そうです。"]),
+        # かっこが閉じていない場合は、分けずにまとめて確認する
+        ("「閉じない。次の文。", ["「閉じない。次の文。"]),
+    ],
+)
+def test_names_with_punctuation_are_not_split(text, expected):
+    assert fact_check.split_sentences(text) == expected
+
+
 def test_passes_when_everything_is_supported():
     result, fetch, decide = _check()
 
     assert result == fact_check.FactCheck([], REASON + DETAIL)
-    # 正解を優先し、不正解の選択肢の記事も調べる
-    fetch.assert_awaited_once_with(["新幹線"], ["E5系", *CHOICES])
+    # 選択肢の言葉ではなく、選択肢ごとの正式な記事名で調べる
+    fetch.assert_awaited_once_with(["新幹線"], ARTICLES)
     text, questions = decide.await_args.args
     assert "### N700S\nN700Sの記事" in text
     assert "「E5系」である" in questions["claim_0"]["instructions"]

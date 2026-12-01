@@ -79,7 +79,11 @@ QUIZ_PROMPT = (
     "- 計算や推理の問題を除き、問題文・正解・解説のすべての文は、日本語版Wikipediaの記事で"
     "確認できる事実だけにすること。\n"
     "- search_terms には、問題文・正解・解説の事実が書かれている日本語版Wikipediaの記事名を"
-    "1〜4個書くこと。1個目は正解の記事にし、同じ名前の別の記事と間違えない正式な記事名にすること"
+    "1〜4個書くこと。\n"
+    "- correct_article には正解の、wrong_articles には間違いの選択肢の(同じ順番で3個)、"
+    "説明が書かれている日本語版Wikipediaの記事名を書くこと。その選択肢だけの記事がなければ、"
+    "説明が書かれている別の記事でよい。計算や推理の問題では、関連する分野の記事でよい。\n"
+    "- 記事名は、同じ名前の別の記事と間違えない正式なものにすること"
     "(例:ギリシア神話の女神なら「ヘラ」ではなく「ヘーラー」)。\n"
     "- 指定された形のJSONだけを出力すること。\n"
     "{avoid}"
@@ -105,6 +109,17 @@ QUIZ_SCHEMA = {
             "maxItems": 4,
             "description": "事実を確認できる日本語版Wikipediaの記事名",
         },
+        "correct_article": {
+            "type": "string",
+            "description": "正解の説明がある日本語版Wikipediaの記事名",
+        },
+        "wrong_articles": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "間違いの選択肢の説明がある日本語版Wikipediaの記事名(同じ順番)",
+        },
     },
     "required": [
         "question",
@@ -112,6 +127,8 @@ QUIZ_SCHEMA = {
         "wrong_answers",
         "explanation",
         "search_terms",
+        "correct_article",
+        "wrong_articles",
     ],
     "additionalProperties": False,
 }
@@ -198,6 +215,7 @@ class _Draft(NamedTuple):
     correct: int
     explanation: str
     search_terms: list[str]
+    choice_articles: list[str]  # 選択肢ごとの記事名。正解が先頭(choices とは順番が違う)
 
 
 def _text(value: object, name: str, max_chars: int) -> str:
@@ -217,7 +235,8 @@ def parse_quiz(text: str) -> _Draft:
     # JSONを指定していても、コードブロック(```json … ```)で囲まれて返ってきた場合に備える。
     data = json.loads(text.strip().removeprefix("```json").strip("`\n "))
     if not isinstance(data, dict) or not all(
-        isinstance(data.get(key), list) for key in ("wrong_answers", "search_terms")
+        isinstance(data.get(key), list)
+        for key in ("wrong_answers", "search_terms", "wrong_articles")
     ):
         raise ValueError("クイズのJSONの形が正しくありません")
 
@@ -227,6 +246,8 @@ def parse_quiz(text: str) -> _Draft:
     ]
     if len(choices) != 4 or has_duplicates(choices):
         raise ValueError("選択肢が4つそろっていないか、重複しています")
+    if len(data["wrong_articles"]) != 3:
+        raise ValueError("間違いの選択肢の記事名が3つそろっていません")
 
     # AIは正解を決まった位置に置きがちなので、並び順はコードで決める。
     random.shuffle(choices)
@@ -238,6 +259,10 @@ def parse_quiz(text: str) -> _Draft:
         search_terms=[
             _text(term, "search_terms", MAX_CHOICE_CHARS)
             for term in data["search_terms"][:MAX_SEARCH_TERMS]
+        ],
+        choice_articles=[
+            _text(title, "記事名", MAX_CHOICE_CHARS)
+            for title in (data.get("correct_article"), *data["wrong_articles"])
         ],
     )
 
@@ -362,6 +387,7 @@ async def create_quiz(
                     draft.correct,
                     draft.explanation,
                     draft.search_terms,
+                    draft.choice_articles,
                 )
                 problems = result.problems
                 draft = draft._replace(explanation=result.explanation)
