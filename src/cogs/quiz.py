@@ -333,7 +333,7 @@ class Quiz(commands.Cog):
 
     @app_commands.command(
         name="quizadd",
-        description="クイズの問題を投稿します。質問に順番に答えるだけで作れます。",
+        description="クイズの問題を投稿します。2つのフォームに入力するだけで作れます。",
     )
     async def quizadd(self, interaction: discord.Interaction):
         # コマンドのIDを使うので、保存をやり直しても同じ投稿だと分かる。

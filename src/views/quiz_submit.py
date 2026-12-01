@@ -1,7 +1,8 @@
-"""`/quizadd` で、クイズの問題を順番に質問しながら入力してもらう画面。
+"""`/quizadd` で、クイズの問題を2つのフォームに入力してもらう画面。
 
-答えがほかの人に見えないように、入力欄(モーダル)と、本人にだけ見えるメッセージを使う。
-Discordでは入力欄を送信した直後に次の入力欄を開けないため、間にボタンをはさむ。
+答えがほかの人に見えないように、フォーム(モーダル)と、本人にだけ見えるメッセージを使う。
+Discordのフォームは5項目までなので、1つ目で問題文、2つ目で4つの選択肢と解説を入力してもらう。
+フォームを送信した直後に次のフォームは開けないため、間にボタンを1つはさむ。
 """
 
 import logging
@@ -23,246 +24,249 @@ from views.quiz import escape_markdown
 
 logger = logging.getLogger(__name__)
 
-# 画面を表示してから、ボタンを使えなくするまでの秒数。Discordでは、表示から15分を
-# 過ぎると案内に書き換えられなくなるため、それより短くする。
-# 開いている入力欄は、開いてからこの秒数まで送信できる。
-TIMEOUT_SECONDS = 14 * 60
+# 開いたフォームを送信できる秒数。送信されなかったフォームを、いつまでも残さないために決めている。
+FORM_TIMEOUT_SECONDS = 60 * 60
+# ボタンを表示してから、使えなくするまでの秒数。Discordでは、表示から15分を過ぎると
+# 案内に書き換えられなくなるため、それより短くする。
+BUTTON_TIMEOUT_SECONDS = 14 * 60
 
 # Discordの埋め込みの説明文の上限
 MAX_EMBED_CHARS = 4096
+
+SHUFFLE_NOTE = (
+    "🔀 4つの選択肢は、ランダムにシャッフルして出題されます。順番は気にしなくて大丈夫です。"
+)
 
 # 投稿を保存して、出題待ちの投稿の数(分からなければNone)を返す処理。
 # 失敗したら、同じ投稿でもう一度呼ばれる(その前に内容を直していることもある)。
 SaveQuiz = Callable[[Quiz], Awaitable[int | None]]
 
 
-class Step(NamedTuple):
+class Field(NamedTuple):
     key: str
-    name: str
-    prompt: str
-    labels: list[str]
+    label: str
     max_chars: int
-    style: discord.TextStyle
+    style: discord.TextStyle = discord.TextStyle.short
+    description: str | None = None
 
 
-STEPS = [
-    Step(
-        "question",
-        "問題文",
-        "まず問題文をください",
-        ["問題文"],
-        MAX_QUESTION_CHARS,
-        discord.TextStyle.paragraph,
-    ),
-    Step(
-        "answer",
-        "正解",
-        "次に正解をください",
-        ["正解"],
-        MAX_CHOICE_CHARS,
-        discord.TextStyle.short,
-    ),
-    Step(
-        "wrong_answers",
-        "不正解",
-        "不正解の選択肢を3つください",
-        ["不正解1", "不正解2", "不正解3"],
-        MAX_CHOICE_CHARS,
-        discord.TextStyle.short,
-    ),
-    Step(
-        "explanation",
-        "解説",
-        "最後に解説をください",
-        ["解説"],
-        MAX_EXPLANATION_CHARS,
-        discord.TextStyle.paragraph,
-    ),
-]
+class Form(NamedTuple):
+    title: str
+    fields: list[Field]
+
+
+WRONG_KEYS = ["wrong1", "wrong2", "wrong3"]
+
+QUESTION_FORM = Form(
+    "クイズの問題を投稿(1/2)",
+    [Field("question", "問題文", MAX_QUESTION_CHARS, discord.TextStyle.paragraph)],
+)
+ANSWER_FORM = Form(
+    "クイズの問題を投稿(2/2)",
+    [
+        Field("answer", "正解", MAX_CHOICE_CHARS, description=SHUFFLE_NOTE),
+        *(Field(key, f"不正解{i}", MAX_CHOICE_CHARS) for i, key in enumerate(WRONG_KEYS, 1)),
+        Field("explanation", "解説", MAX_EXPLANATION_CHARS, discord.TextStyle.paragraph),
+    ],
+)
+
+# 問題文を直すボタン(ボタンの文字, 開くフォーム)
+FIX_QUESTION = ("問題文を直す", QUESTION_FORM)
 
 
 class QuizSubmission:
-    """1人分の入力の途中経過。"""
+    """1回の `/quizadd` での投稿。"""
 
     def __init__(self, save: SaveQuiz):
         self.save = save
-        # 受け付けた内容 {Step.key: 入力欄ごとの値}
-        self.values: dict[str, list[str]] = {}
-        # 最後に入力された内容。受け付けられなかったときも、次の入力欄に残しておく。
-        self.inputs: dict[str, list[str]] = {}
-        # 投稿した・やめた・投稿の保存中なら、それ以上は操作を受け付けない。
+        # これまでに入力された内容 {Field.key: 内容}。直すときに、フォームに残しておく。
+        self.inputs: dict[str, str] = {}
+        # 投稿済みか、保存中なら、それ以上は操作を受け付けない(二重に投稿しない)。
         self.closed = False
         self.view: SubmissionView | None = None
 
-    def next_step(self) -> Step | None:
-        """まだ入力していない最初の項目を返す。すべて入力済みならNone。"""
-        return next((step for step in STEPS if step.key not in self.values), None)
-
-    def accept(self, step: Step, inputs: list[str]) -> str | None:
-        """入力を受け付ける。受け付けられなければ、その理由を返す。
+    def find_error(self, form: Form) -> str | None:
+        """入力済みのフォームに問題があれば、利用者に見せる理由を返す。
 
         内容が正しいかは確認しない。空欄と、正解が決まらなくなる選択肢の重複だけを確認する。
         """
-        inputs = [text.strip() for text in inputs]
-        self.inputs[step.key] = inputs
-        if not all(inputs):
+        if not all(self.inputs.get(field.key) for field in form.fields):
             return "空欄があります。すべて入力してください。"
-        values = self.values | {step.key: inputs}
-        if has_duplicates([*values.get("answer", []), *values.get("wrong_answers", [])]):
+        if form is ANSWER_FORM and has_duplicates(
+            [self.inputs[key] for key in ("answer", *WRONG_KEYS)]
+        ):
             return "同じ選択肢があります。4つとも違う内容にしてください。"
-        self.values = values
         return None
 
     def build_quiz(self) -> Quiz:
         return make_user_quiz(
-            self.values["question"][0],
-            self.values["answer"][0],
-            self.values["wrong_answers"],
-            self.values["explanation"][0],
+            self.inputs["question"],
+            self.inputs["answer"],
+            [self.inputs[key] for key in WRONG_KEYS],
+            self.inputs["explanation"],
         )
 
-    def build_embed(self) -> discord.Embed:
-        """ここまでに入力した内容を表示する。"""
-        lines = []
-        for step in STEPS:
-            if step.key in self.values:
-                text = escape_markdown(" / ".join(self.values[step.key]))
-                lines.append(f"**{step.name}:** {text}")
+    def build_preview(self) -> discord.Embed:
+        """これまでに入力された内容を表示する。"""
+        lines = [
+            f"**{field.label}:** {escape_markdown(self.inputs[field.key])}"
+            for form in (QUESTION_FORM, ANSWER_FORM)
+            for field in form.fields
+            if self.inputs.get(field.key)
+        ]
         description = "\n".join(lines)
         # 記号が多いとエスケープで長くなる。確認用の表示だけを省略し、投稿内容は変えない。
         if len(description) > MAX_EMBED_CHARS:
             description = description[: MAX_EMBED_CHARS - 1] + "…"
         return discord.Embed(color=discord.Color.blue(), description=description or None)
 
+    async def open(self, interaction: discord.Interaction, form: Form) -> None:
+        await interaction.response.send_modal(SubmissionModal(self, form))
+
     async def start(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(StepModal(self, STEPS[0]))
+        await self.open(interaction, QUESTION_FORM)
 
-    async def show(self, interaction: discord.Interaction, error: str | None = None) -> None:
-        """次の質問(すべて入力済みなら確認画面)を表示する。"""
-        step = self.next_step()
-        if step:
-            content = f"**{step.prompt}**({STEPS.index(step) + 1}/{len(STEPS)})"
-        else:
-            content = "**この内容で投稿しますか？**\n正解の位置(1〜4)は、ランダムに決まります。"
-        if error:
-            content = f":warning: {error}\n\n{content}"
+    async def receive(self, interaction: discord.Interaction, inputs: dict[str, str]) -> None:
+        """フォームの内容を受け取る。すべてそろったら保存し、まだなら次に進むボタンを出す。"""
+        self.inputs |= {key: text.strip() for key, text in inputs.items()}
+        has_answer = "answer" in self.inputs
+        question_error = self.find_error(QUESTION_FORM)
+        answer_error = self.find_error(ANSWER_FORM) if has_answer else None
+        is_ready = has_answer and not (question_error or answer_error)
+        # ここまでに待つ処理をはさまないので、同時に送信されても保存は1回だけになる。
+        self.closed = is_ready
 
-        if self.view:
-            self.view.stop()
-        self.view = SubmissionView(self, interaction)
-        message = {"content": content, "embed": self.build_embed(), "view": self.view}
-        if not self.values:
-            message["embed"] = None
+        # 3秒以内に応答しないと失敗になるため、保存する前に受付だけ返しておく。
         if interaction.message is None:
-            # コマンドから開いた最初の入力欄には、書き換えるメッセージがまだない。
-            if message["embed"] is None:
-                del message["embed"]
-            await interaction.response.send_message(**message, ephemeral=True)
+            # コマンドから開いたフォームには、書き換えるメッセージがまだない。
+            await interaction.response.defer(ephemeral=True, thinking=True)
         else:
-            await interaction.response.edit_message(**message)
+            await interaction.response.defer()
 
-    async def submit(self, interaction: discord.Interaction) -> None:
-        """入力された問題を保存する。失敗しても、入力した内容は残す。"""
-        # 保存中にもう一度押されても、二重に投稿しない。
-        self.closed = True
-        await interaction.response.defer()
+        if question_error:
+            await self._show(interaction, f":warning: {question_error}", [FIX_QUESTION])
+        elif not is_ready:
+            # 1つ目のフォームだけで終わったと思われやすいので、まだ途中だとはっきり伝える。
+            label = "選択肢と解説を直す" if answer_error else "選択肢と解説を入力する"
+            warning = f":warning: {answer_error}\n" if answer_error else ""
+            await self._show(
+                interaction,
+                f"{warning}**✏️ まだ投稿は完了していません！(1/2)**\n"
+                f"下の「{label}」を押して、フォームを送信すると投稿が完了します。\n"
+                f"{SHUFFLE_NOTE}",
+                [(label, ANSWER_FORM), FIX_QUESTION],
+            )
+        else:
+            await self._save(interaction)
+
+    async def _save(self, interaction: discord.Interaction) -> None:
         try:
             count = await self.save(self.build_quiz())
         except Exception:
             logger.exception("Failed to save the submitted quiz")
             self.closed = False
-            # 保存中に時間切れになっていても押せるように、ボタンを作り直す。
-            self.view.stop()
-            self.view = SubmissionView(self, interaction)
-            await interaction.edit_original_response(
-                content=(
-                    ":warning: 保存できませんでした。入力した内容は残っているので、"
-                    "少し待ってからもう一度「投稿する」を押してください。"
-                ),
-                view=self.view,
+            await self._show(
+                interaction,
+                ":warning: 保存できませんでした。入力した内容は残っているので、"
+                "少し待ってから「もう一度投稿する」を押してください。",
+                [("もう一度投稿する", None), FIX_QUESTION, ("選択肢と解説を直す", ANSWER_FORM)],
             )
             return
-        self.view.stop()
+
+        if self.view:
+            self.view.stop()
         waiting = "" if count is None else f"(出題待ち: {count}問)"
         await interaction.edit_original_response(
             content=(
                 "✅ **問題を投稿しました！**\n"
-                f"投稿された問題は、古い順に1日1問ずつ出題します。{waiting}"
+                "選択肢はランダムにシャッフルして、古い投稿から順に1日1問ずつ出題します。"
+                f"{waiting}"
             ),
+            embed=self.build_preview(),
             view=None,
         )
 
-    async def cancel(self, interaction: discord.Interaction) -> None:
-        self.closed = True
-        self.view.stop()
-        await interaction.response.edit_message(
-            content="投稿をやめました。", embed=None, view=None
+    async def _show(
+        self,
+        interaction: discord.Interaction,
+        content: str,
+        buttons: list[tuple[str, Form | None]],
+    ) -> None:
+        """入力した内容と、次に進むためのボタンを表示する。"""
+        if self.view:
+            self.view.stop()
+        self.view = SubmissionView(self, interaction, buttons)
+        await interaction.edit_original_response(
+            content=content, embed=self.build_preview(), view=self.view
         )
 
     async def reject_if_closed(self, interaction: discord.Interaction) -> bool:
-        """すでに終わっている場合は、そう伝えてTrueを返す。"""
+        """すでに投稿済みか保存中の場合は、そう伝えてTrueを返す。"""
         if self.closed:
             await interaction.response.send_message(
-                "この投稿の入力は終わっています。新しく投稿するには `/quizadd` を使ってください。",
+                "この問題は投稿済みか、保存しているところです。"
+                "別の問題を投稿するには `/quizadd` を使ってください。",
                 ephemeral=True,
             )
         return self.closed
 
 
-class StepModal(discord.ui.Modal):
-    """1つの質問の入力欄。"""
+class SubmissionModal(discord.ui.Modal):
+    """Form の項目を入力するフォーム。前に入力した内容があれば、残しておく。"""
 
-    def __init__(self, submission: QuizSubmission, step: Step):
-        super().__init__(title=step.prompt, timeout=TIMEOUT_SECONDS)
+    def __init__(self, submission: QuizSubmission, form: Form):
+        super().__init__(title=form.title, timeout=FORM_TIMEOUT_SECONDS)
         self.submission = submission
-        self.step = step
-        previous = submission.inputs.get(step.key, [None] * len(step.labels))
-        self.fields = [
-            discord.ui.TextInput(
-                style=step.style, max_length=step.max_chars, default=value or None
+        self.inputs: dict[str, discord.ui.TextInput] = {}
+        for field in form.fields:
+            text_input = discord.ui.TextInput(
+                style=field.style,
+                max_length=field.max_chars,
+                default=submission.inputs.get(field.key) or None,
             )
-            for value in previous
-        ]
-        for label, field in zip(step.labels, self.fields, strict=True):
-            self.add_item(discord.ui.Label(text=label, component=field))
+            self.inputs[field.key] = text_input
+            self.add_item(
+                discord.ui.Label(
+                    text=field.label, description=field.description, component=text_input
+                )
+            )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if await self.submission.reject_if_closed(interaction):
             return
-        error = self.submission.accept(self.step, [field.value for field in self.fields])
-        await self.submission.show(interaction, error)
+        inputs = {key: text_input.value for key, text_input in self.inputs.items()}
+        await self.submission.receive(interaction, inputs)
 
 
 class SubmissionView(discord.ui.View):
-    """次の入力欄を開くボタン。すべて入力済みなら、投稿と修正のボタン。"""
+    """フォームを開くボタン。buttons は (ボタンの文字, 開くフォーム) で、先頭を目立たせる。
 
-    def __init__(self, submission: QuizSubmission, interaction: discord.Interaction):
-        super().__init__(timeout=TIMEOUT_SECONDS)
+    フォームがNoneのボタンは、入力済みの内容でもう一度投稿する。
+    """
+
+    def __init__(
+        self,
+        submission: QuizSubmission,
+        interaction: discord.Interaction,
+        buttons: list[tuple[str, Form | None]],
+    ):
+        super().__init__(timeout=BUTTON_TIMEOUT_SECONDS)
         self.submission = submission
         self.interaction = interaction
-        self.deadline = time.monotonic() + TIMEOUT_SECONDS
+        self.deadline = time.monotonic() + BUTTON_TIMEOUT_SECONDS
+        style = discord.ButtonStyle.primary
+        for label, form in buttons:
+            button = discord.ui.Button(label=label, style=style)
+            button.callback = self._make_callback(form)
+            self.add_item(button)
+            style = discord.ButtonStyle.secondary
 
-        step = submission.next_step()
-        if step:
-            self._add_button("入力する", discord.ButtonStyle.primary, self._open(step))
-        else:
-            self._add_button("投稿する", discord.ButtonStyle.success, submission.submit)
-        # 入力済みの項目は、途中でも確認画面でも直せる。
-        for done in STEPS:
-            if done.key in submission.values:
-                self._add_button(
-                    f"{done.name}を直す", discord.ButtonStyle.secondary, self._open(done), row=1
-                )
-        self._add_button("やめる", discord.ButtonStyle.danger, submission.cancel)
-
-    def _add_button(self, label, style, callback, row=0):
-        button = discord.ui.Button(label=label, style=style, row=row)
-        button.callback = callback
-        self.add_item(button)
-
-    def _open(self, step: Step):
+    def _make_callback(self, form: Form | None):
         async def callback(interaction: discord.Interaction):
-            await interaction.response.send_modal(StepModal(self.submission, step))
+            if form is None:
+                await self.submission.receive(interaction, {})
+            else:
+                await self.submission.open(interaction, form)
 
         return callback
 
@@ -273,14 +277,14 @@ class SubmissionView(discord.ui.View):
         return not await self.submission.reject_if_closed(interaction)
 
     async def on_timeout(self) -> None:
-        # 保存中や終了後の表示は書き換えない。
+        # 保存中や投稿後の表示は書き換えない。
         if self.submission.closed:
             return
-        # 入力中の内容が失われないように、開いている入力欄からは続けられるようにしておく。
+        # 入力中の内容が失われないように、開いているフォームからは続けられるようにしておく。
         try:
             await self.interaction.edit_original_response(
                 content=(
-                    "時間切れになりました。入力欄を開いている場合は、そのまま送信すれば"
+                    "時間切れになりました。フォームを開いている場合は、そのまま送信すれば"
                     "続けられます。閉じた場合は、もう一度 `/quizadd` からやり直してください。"
                 ),
                 view=None,

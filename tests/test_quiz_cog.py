@@ -481,13 +481,13 @@ def test_every_quiz_footer_invites_people_to_submit():
         assert "/quizadd でオリジナルの問題を追加できるよ" in last_line
 
 
-def test_quizadd_opens_the_first_question_and_saves_the_quiz():
+def test_quizadd_opens_the_first_form_and_saves_the_quiz():
     async def scenario():
         interaction = MagicMock(id=1529875810931052584)
         interaction.response.send_modal = AsyncMock()
         await QuizCog.quizadd.callback(_cog(), interaction)
         modal = interaction.response.send_modal.await_args.args[0]
-        assert modal.title == "まず問題文をください"
+        assert modal.title == "クイズの問題を投稿(1/2)"
         assert await modal.submission.save(_user_quiz("投稿")) == 1
 
     asyncio.run(scenario())
