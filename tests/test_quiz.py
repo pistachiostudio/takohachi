@@ -3,8 +3,10 @@ import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from tenacity import wait_none
 
-from libs import fact_check, gemini, quiz
+from libs import fact_check, gemini, gemini_decision, quiz
+from libs.http_client import APIError
 
 
 def _draft_json(**overrides):
@@ -211,6 +213,37 @@ def test_wikipedia_outage_stops_without_using_the_quiz(check_facts):
 
     assert _run(FakeApi(), genre="地理") is None
     check_facts.assert_awaited_once()
+
+
+def test_quota_error_in_the_fact_check_stops_the_run(check_facts):
+    check_facts.side_effect = fact_check.QuotaExceededError("limit")
+    api = FakeApi()
+
+    assert _run(api, genre="地理") is None
+    assert len(api.generated) == 1
+
+
+def test_quota_error_in_the_first_check_stops_the_run(monkeypatch):
+    monkeypatch.setattr(gemini_decision.decide.retry, "wait", wait_none())
+    api = FakeApi(decision_error=APIError("too many requests", status_code=429))
+
+    assert _run(api, genre="地理") is None
+    assert len(api.generated) == 1
+
+
+def test_quota_error_of_every_generation_model_stops_the_run():
+    error = APIError("too many requests", status_code=429)
+    with patch("libs.gemini._generate_with_model", new=AsyncMock(side_effect=error)) as generate:
+        assert asyncio.run(quiz.create_quiz()) is None
+
+    assert generate.await_count == len(gemini.GEMINI_MODELS)
+
+
+def test_other_api_errors_do_not_stop_the_run():
+    api = FakeApi(decision_error=APIError("bad request", status_code=400))
+
+    assert _run(api, genre="地理") is None
+    assert len(api.generated) == quiz.MAX_ATTEMPTS
 
 
 def test_wikipedia_is_not_accessed_for_already_rejected_quiz(check_facts):

@@ -177,6 +177,16 @@ def test_format_section_without_model():
     assert text == "本文\n(Powered by Gemini)"
 
 
+def test_decision_token_usage_is_logged(caplog):
+    response = _noul() | {"usage": {"total_input_tokens": 123}}
+
+    with caplog.at_level("INFO", logger="libs.gemini_decision"):
+        result, _ = _run([_gemini("雑学"), response])
+
+    assert result.truth is not None
+    assert "input_tokens=123 input_chars=2" in caplog.text
+
+
 def test_transient_decision_error_is_retried(monkeypatch):
     monkeypatch.setattr(gemini_decision.decide.retry, "wait", wait_none())
 

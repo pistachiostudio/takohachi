@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from libs import fact_check, gemini, gemini_decision
+from libs.http_client import APIError
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,8 @@ QUIZ_PROMPT = (
     "- 問題文は200文字以内、選択肢はそれぞれ40文字以内、解説は150文字以内にすること。\n"
     "- 選択肢はあとで並べ替えるので、選択肢の文に番号や記号を付けず、"
     "問題文や解説でも選択肢の番号に触れないこと。\n"
-    "- 解説は、1文目になぜそれが正解なのかを書き、全体を短く分かりやすくすること。"
+    "- 解説は、1文目に正解の根拠となる事実だけを簡潔に書き、全体を短く分かりやすくすること。"
+    "1文目には、記事に書かれていない理由・目的・効果などを付け足さないこと。"
     # 裏付けられない文は、2文目以降なら確認のときに削るため(fact_check)。
     "2文目以降は、どの文が削られても意味が通るように、それぞれ独立した文にすること。\n"
     # 正解の判定に関係のない細かい情報には間違いが混ざりやすく、検証でも見逃すことがあるため。
@@ -394,6 +396,13 @@ async def create_quiz(
         except fact_check.SourceUnavailableError:
             # 続けてアクセスするとWikipediaに負担をかけるため、今回はここでやめる。
             logger.exception("Wikipedia is unavailable; giving up for now")
+            return None
+        except (fact_check.QuotaExceededError, APIError) as e:
+            if isinstance(e, APIError) and e.status_code != 429:
+                logger.exception("Failed to generate or verify quiz (attempt %d)", attempt)
+                continue
+            # 続けて使うと、/dic や朝の雑学など、同じ上限を使う機能まで止めてしまう。
+            logger.exception("Gemini quota was exceeded; giving up for now")
             return None
         except Exception:
             logger.exception("Failed to generate or verify quiz (attempt %d)", attempt)

@@ -436,8 +436,9 @@ class QuizTest(commands.Cog):
             quiz, waiting_id = await self.quiz.prepare_quiz(quiz_date), None
         if quiz is None:
             result = (
-                ":warning: 今回作った問題は、どれも確認に合格しませんでした。詳しくはログを確認して"
-                "ください。(本番では、作り置きか予備の問題を出すので休みにはなりません)"
+                ":warning: 今回は問題を用意できませんでした。(確認で不合格になったか、Geminiの"
+                "利用上限・混雑、Wikipediaの障害などが原因です。詳しくはログを確認してください)\n"
+                "本番では、みんなの投稿・作り置き・予備の問題から出すので、休みにはなりません。"
             )
         else:
             await self._send(interaction.channel, quiz_date, quiz, waiting_id)

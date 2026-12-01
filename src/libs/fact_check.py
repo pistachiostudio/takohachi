@@ -5,7 +5,10 @@
 
 import asyncio
 import logging
+import math
 import re
+import time
+from collections import Counter
 from typing import NamedTuple
 
 from libs import gemini_decision
@@ -15,10 +18,20 @@ from libs.utils import USER_AGENT
 logger = logging.getLogger(__name__)
 
 API_URL = "https://ja.wikipedia.org/w/api.php"
-# 1つの問題で調べる記事の数と、1記事あたりの文字数の上限(判定モデルの入力上限に収めるため)。
-# 速度や年号などは記事の先頭にある表(infobox)に書かれていることが多い。
+# 1つの問題で調べる記事の数と、1記事で読む文字数の上限
 MAX_ARTICLES = 8
-MAX_ARTICLE_CHARS = 20_000
+MAX_ARTICLE_CHARS = 100_000
+# 判定モデルに送る資料の合計の文字数。無料枠は1分に5万トークンまでで、/dic や朝の雑学など、
+# 同じプロジェクトのすべてで共有するため、ほかの機能の分も残るように少なめにする。
+MAX_SOURCE_CHARS = 16_000
+# 資料を選ぶときの、1つの部分の文字数
+PASSAGE_CHARS = 400
+# 関係の深さにかかわらず、記事の先頭から必ず送る部分の数(正解の記事と、ほかの記事)。
+# 何の記事かが分かる説明や、速度・年号などの表(infobox)があることが多い。
+ANSWER_LEAD_PASSAGES = 4
+LEAD_PASSAGES = 1
+# 照らし合わせをする間隔(秒)。1分ごとの上限を超えないように、1分より長く空ける。
+CHECK_INTERVAL_SECONDS = 65
 # 検索したときに、曖昧さ回避ページを飛ばして調べる件数
 SEARCH_LIMIT = 3
 # 検索語の文字数の上限。Wikipediaの検索は、300文字を超えるとエラーになる。
@@ -37,6 +50,13 @@ OTHER_ANSWER_THRESHOLD = 0.3
 # 記事名に使えない文字(「|」は、APIでは記事名の区切りになる)
 INVALID_TITLE_CHARS = re.compile(r"[|#<>\[\]{}]")
 DISAMBIGUATION_TEMPLATE = re.compile(r"\{\{\s*(aimai|曖昧さ回避|disambig)", re.IGNORECASE)
+
+# 記事のうち、事実の確認に使わない部分(コメント・出典・画像・分類)。表(infobox)は残す。
+UNUSED_WIKITEXT = re.compile(
+    r"<!--.*?-->|<ref\b[^>]*/>|<ref\b[^>]*>.*?</ref>"
+    r"|\[\[(?:ファイル|画像|File|Image|Category|カテゴリ):(?:[^\[\]]|\[\[[^\[\]]*\]\])*\]\]",
+    re.DOTALL | re.IGNORECASE,
+)
 
 # Wikipedia全体が使えないことを示すエラー。これ以外は、その問い合わせだけの問題とみなす。
 UNAVAILABLE_ERRORS = {"maxlag", "ratelimited", "readonly"}
@@ -65,6 +85,10 @@ VERDICTS = {
 
 class SourceUnavailableError(Exception):
     """Wikipediaから記事を取得できなかった(混雑・制限・障害など)。"""
+
+
+class QuotaExceededError(Exception):
+    """Geminiの利用上限に達していて、少し待っても確認できなかった。"""
 
 
 class FactCheck(NamedTuple):
@@ -146,7 +170,7 @@ def _article_text(page: dict) -> str | None:
         return None
     if "disambiguation" in page.get("pageprops", {}) or DISAMBIGUATION_TEMPLATE.search(text):
         return None
-    return text[:MAX_ARTICLE_CHARS]
+    return UNUSED_WIKITEXT.sub("", text)[:MAX_ARTICLE_CHARS]
 
 
 async def _fetch_by_title(titles: list[str]) -> dict[str, tuple[str, str]]:
@@ -214,6 +238,92 @@ async def fetch_articles(search_terms: list[str], choice_articles: list[str]) ->
     return articles
 
 
+def _bigrams(text: str) -> set[str]:
+    """文章を、続いた2文字の集まりにする(日本語を単語に分けずに、似ているかを比べるため)。"""
+    text = re.sub(r"\s+", "", text)
+    return {text[i : i + 2] for i in range(len(text) - 1)}
+
+
+def _split_passages(text: str) -> list[str]:
+    """記事を、行の途中でなるべく切らないように、PASSAGE_CHARS 文字以内の部分に分ける。"""
+    passages: list[str] = []
+    current = ""
+    for line in filter(None, map(str.strip, text.splitlines())):
+        for start in range(0, len(line), PASSAGE_CHARS):
+            piece = line[start : start + PASSAGE_CHARS]
+            if current and len(current) + 1 + len(piece) > PASSAGE_CHARS:
+                passages.append(current)
+                current = piece
+            else:
+                current = f"{current}\n{piece}" if current else piece
+    return [*passages, current] if current else passages
+
+
+def select_sources(articles: dict[str, str], claims: list[str]) -> str:
+    """記事から確認に必要な部分を選び、合計 MAX_SOURCE_CHARS 文字以内の資料にする。
+
+    articles は正解の記事を先頭にする。各記事の先頭は必ず入れ、残りは確認する文(claims)と
+    関係の深い部分を、記事の後ろのほうからも選ぶ。資料の中では元の順番に並べる。
+    """
+    passages = [
+        (title, index, passage)
+        for title, text in articles.items()
+        for index, passage in enumerate(_split_passages(text))
+    ]
+    bigrams = [_bigrams(passage) for _, _, passage in passages]
+    # 「です」のようにどこにでもある文字より、あまり出てこない文字が一致する部分を優先する。
+    frequency = Counter(bigram for found in bigrams for bigram in found)
+    target = _bigrams("".join(claims))
+    answer_title = next(iter(articles), None)
+
+    def priority(i: int) -> tuple[bool, float]:
+        title, index, _ = passages[i]
+        lead = ANSWER_LEAD_PASSAGES if title == answer_title else LEAD_PASSAGES
+        # sorted では小さいものが先になる。同じ値なら、先に並んだ記事(正解)が優先される。
+        score = sum(math.log(1 + len(passages) / frequency[b]) for b in bigrams[i] & target)
+        return index >= lead, -score
+
+    selected: dict[str, dict[int, str]] = {}
+    remaining = MAX_SOURCE_CHARS
+    for i in sorted(range(len(passages)), key=priority):
+        title, index, passage = passages[i]
+        # 見出し(### 記事名)と、部分の間の「…」も数に入れる。
+        cost = len(passage) + 3 + (0 if title in selected else len(title) + 7)
+        if cost <= remaining:
+            selected.setdefault(title, {})[index] = passage
+            remaining -= cost
+
+    return "\n\n".join(
+        f"### {title}\n" + "\n…\n".join(text for _, text in sorted(selected[title].items()))
+        for title in articles
+        if title in selected
+    )
+
+
+# 前回、判定モデルに資料を送った時刻(まだなければNone)
+_last_sent: float | None = None
+
+
+async def _decide(input: str, questions: dict) -> dict[str, dict]:
+    """間隔を空けて、判定モデルに資料を送る。利用上限に達したら、待って1回だけやり直す。"""
+    global _last_sent
+    for is_retry in (False, True):
+        if _last_sent is not None:
+            await asyncio.sleep(max(_last_sent + CHECK_INTERVAL_SECONDS - time.monotonic(), 0))
+        try:
+            return await gemini_decision.decide_long(input, questions, timeout=120)
+        except APIError as e:
+            if e.status_code != 429:
+                raise
+            if is_retry:
+                raise QuotaExceededError("Gemini Decisionの利用上限に達しています") from e
+            logger.warning("Fact check: rate limited; waiting before one more try")
+        finally:
+            # 失敗した場合も使用量に数えられることがあるため、次まで間隔を空ける。
+            _last_sent = time.monotonic()
+    raise AssertionError("unreachable")
+
+
 async def check(
     question: str,
     choices: list[str],
@@ -261,18 +371,23 @@ async def check(
             "false_description": "正解といえる選択肢は1つだけ",
         },
     }
-    sources = "\n\n".join(f"### {title}\n{text}" for title, text in articles.items())
-    answers = await gemini_decision.decide(
+    # 記事が長いと時間がかかるため、ほかの処理を止めないように別スレッドで選ぶ。
+    sources = await asyncio.to_thread(select_sources, articles, [*claims, *choices])
+    answers = await _decide(
         f"問題: {question}\n選択肢: {' / '.join(choices)}\n正解: {answer}\n"
         f"解説: {explanation}\n\n資料(日本語版Wikipedia):\n{sources}",
         questions,
-        timeout=120,
     )
 
     verdicts = [answers[f"claim_{i}"]["probabilities"] for i in range(len(claims))]
     other_answer = answers["other_answer"]["noul"]
     # 閾値を実データで調整するため、通った場合も含めて毎回残す。
-    logger.info("Fact check: articles=%s other_answer=%.3f", ", ".join(articles), other_answer)
+    logger.info(
+        "Fact check: articles=%s source_chars=%d other_answer=%.3f",
+        ", ".join(articles),
+        len(sources),
+        other_answer,
+    )
     for claim, verdict in zip(claims, verdicts, strict=True):
         logger.info(
             "Fact check: supported=%.3f contradicted=%.3f not_found=%.3f claim=%r",

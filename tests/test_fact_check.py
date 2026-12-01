@@ -2,8 +2,9 @@ import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from tenacity import wait_none
 
-from libs import fact_check
+from libs import fact_check, gemini_decision
 from libs.http_client import APIError
 from libs.utils import USER_AGENT
 
@@ -12,6 +13,11 @@ CHOICES = ["E7系", "800系", "E5系", "N700S"]
 ARTICLES = ["新幹線E5系電車", "新幹線E7系電車", "新幹線800系電車", "新幹線N700S系電車"]
 REASON = "E5系は最高320km/hで走ります。"
 DETAIL = "N700Sは山陽新幹線で最高285km/hです。"
+
+
+@pytest.fixture(autouse=True)
+def _no_previous_check(monkeypatch):
+    monkeypatch.setattr(fact_check, "_last_sent", None)
 
 
 def _page(title, text="本文", **extra):
@@ -85,7 +91,7 @@ def _check(explanation=REASON + DETAIL, verdicts=(), other_answer=0.01, articles
     decide_mock = AsyncMock(side_effect=decide)
     with (
         patch("libs.fact_check.fetch_articles", new=fetch),
-        patch("libs.fact_check.gemini_decision.decide", new=decide_mock),
+        patch("libs.fact_check.gemini_decision.decide_long", new=decide_mock),
     ):
         result = asyncio.run(
             fact_check.check(QUESTION, CHOICES, 2, explanation, ["新幹線"], ARTICLES)
@@ -234,6 +240,156 @@ def test_long_names_stay_within_wikipedia_limits():
 
     assert wikipedia.titles == []  # 記事名としては長すぎるので、検索だけをする
     assert max(len(text) for text in wikipedia.searched) == fact_check.MAX_SEARCH_CHARS
+
+
+def test_unused_parts_are_removed_but_the_infobox_is_kept():
+    text = (
+        '{{鉄道車両\n| 最高運転速度 = 山陽：300km/h<ref name="a">出典1</ref><ref name="a" />\n}}\n'
+        "<!-- 編集者向けの\nメモ -->'''N700S'''は[[新幹線]]の車両。<references />\n"
+        "[[ファイル:n700s.jpg|thumb|[[東京駅]]の車両]]\n[[Category:新幹線]]"
+    )
+    wikipedia = FakeWikipedia(pages={"N700S": _page("N700S", text)})
+
+    article = _fetch(wikipedia, [], ["N700S"])[0]["N700S"]
+
+    assert "最高運転速度 = 山陽：300km/h" in article
+    assert "[[新幹線]]の車両" in article
+    for unused in ("出典1", "編集者", "n700s.jpg", "東京駅", "Category"):
+        assert unused not in article
+
+
+# --- 資料の選び方 ---
+
+
+def _filler(name, count=200):
+    """確認する文と関係のない、長い記事の本文を作る。"""
+    return [f"{name}についての無関係な記述{i}。" + "あいうえお" * 40 for i in range(count)]
+
+
+def test_sources_are_limited_in_total():
+    articles = {f"記事{i}": "\n".join(_filler(f"話題{i}")) for i in range(8)}
+
+    sources = fact_check.select_sources(articles, ["正解は富士山である。"])
+
+    assert len(sources) <= fact_check.MAX_SOURCE_CHARS
+    assert len(sources) > fact_check.MAX_SOURCE_CHARS * 0.9
+    # どの記事も、何の記事かが分かる先頭は入っている
+    for i in range(8):
+        assert f"### 記事{i}\n話題{i}についての無関係な記述0。" in sources
+
+
+def test_relevant_part_is_found_even_at_the_end_of_a_long_article():
+    fact = "ペコリーノ・ロマーノは羊乳から作られるチーズである。"
+    articles = {
+        "カルボナーラ": "\n".join(_filler("料理")),
+        "ペコリーノ・ロマーノ": "\n".join([*_filler("チーズ"), fact, *_filler("産地", 5)]),
+    }
+
+    sources = fact_check.select_sources(articles, ["ペコリーノ・ロマーノは羊乳のチーズだ。"])
+
+    assert fact in sources
+    # 元の記事の順番を保ち、省いた部分は「…」で分かるようにする
+    assert sources.index("チーズについての無関係な記述0。") < sources.index(fact)
+    assert "\n…\n" in sources
+
+
+def test_answer_article_gets_a_longer_lead():
+    articles = {name: "\n".join(_filler(name)) for name in ("正解", "不正解")}
+
+    with patch("libs.fact_check.MAX_SOURCE_CHARS", 2_300):
+        answer, wrong = fact_check.select_sources(articles, ["関係ない"]).split("### 不正解")
+
+    assert len(answer) > len(wrong) * 2
+
+
+def test_short_articles_are_used_as_they_are():
+    articles = {"富士山": "富士山は日本一高い山。\n標高は3,776m。", "北岳": "北岳は2番目に高い。"}
+
+    sources = fact_check.select_sources(articles, ["富士山は日本一高い。"])
+
+    assert sources == (
+        "### 富士山\n富士山は日本一高い山。\n標高は3,776m。\n\n### 北岳\n北岳は2番目に高い。"
+    )
+
+
+def test_long_lines_and_empty_articles_are_handled():
+    sources = fact_check.select_sources({"空": " \n ", "長い": "あ" * 50_000}, ["い"])
+
+    assert "### 空" not in sources
+    assert 0 < len(sources) <= fact_check.MAX_SOURCE_CHARS
+
+
+# --- 利用上限 ---
+
+
+def _decide(side_effect, elapsed=0):
+    """前回の照合から elapsed 秒たった状態で、判定モデルに送る。待った秒数も返す。"""
+    clock = [1000.0]
+
+    async def sleep(seconds):
+        waited.append(seconds)
+        clock[0] += seconds
+
+    waited = []
+    decide = AsyncMock(side_effect=side_effect)
+    fact_check._last_sent = None if elapsed is None else clock[0] - elapsed
+    with (
+        patch("libs.fact_check.gemini_decision.decide_long", new=decide),
+        patch("libs.fact_check.asyncio.sleep", new=sleep),
+        patch("libs.fact_check.time.monotonic", side_effect=lambda: clock[0]),
+    ):
+        try:
+            result = asyncio.run(fact_check._decide("資料", {}))
+        except Exception as e:
+            result = e
+    return result, decide.await_count, waited
+
+
+@pytest.mark.parametrize(("elapsed", "expected"), [(None, []), (5, [60]), (300, [0])])
+def test_checks_are_spaced_out(elapsed, expected):
+    assert _decide([{"ok": 1}], elapsed) == ({"ok": 1}, 1, expected)
+
+
+def test_rate_limit_is_retried_once_after_waiting():
+    limited = APIError("too many requests", status_code=429)
+
+    assert _decide([limited, {"ok": 1}], None) == ({"ok": 1}, 2, [65])
+
+
+def test_rate_limit_is_reported_when_waiting_does_not_help():
+    limited = APIError("too many requests", status_code=429)
+
+    result, count, _ = _decide([limited, limited], None)
+
+    assert isinstance(result, fact_check.QuotaExceededError)
+    assert count == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "posts"),
+    [(429, fact_check.QuotaExceededError, 2), (503, APIError, 3)],
+)
+def test_number_of_requests_actually_sent(monkeypatch, status, error, posts):
+    # 通信だけを置き換え、共通の再試行も含めて、資料を何回送るかを確かめる
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    monkeypatch.setattr(gemini_decision.decide_long.retry, "wait", wait_none())
+    post = AsyncMock(side_effect=APIError("error", status_code=status))
+    with (
+        patch("libs.http_client.HTTPClient.post", new=post),
+        patch("libs.fact_check.CHECK_INTERVAL_SECONDS", 0),
+        pytest.raises(error),
+    ):
+        asyncio.run(fact_check._decide("資料", {}))
+
+    assert post.await_count == posts
+
+
+def test_other_errors_are_not_retried():
+    error = APIError("bad request", status_code=400)
+
+    result, count, waited = _decide([error], None)
+
+    assert (result, count, waited) == (error, 1, [])
 
 
 # --- 照らし合わせ ---
