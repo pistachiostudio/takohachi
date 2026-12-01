@@ -387,6 +387,12 @@ def test_user_quiz_embed_has_no_difficulty():
     assert "Powered by" not in embed.footer.text
 
 
+def test_every_quiz_footer_invites_people_to_submit():
+    for quiz in (QUIZ, _user_quiz("投稿"), *get_fallback_quizzes()):
+        last_line = build_quiz_embed(quiz).footer.text.splitlines()[-1]
+        assert "/quizadd でオリジナルの問題を追加できるよ" in last_line
+
+
 def test_quizadd_opens_the_first_question_and_saves_the_quiz():
     async def scenario():
         interaction = MagicMock(id=1529875810931052584)

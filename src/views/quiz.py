@@ -23,6 +23,7 @@ def build_quiz_embed(quiz: Quiz) -> discord.Embed:
         iq = IQ_LEVELS[quiz.difficulty]
         header += f"**難易度:** {quiz.difficulty}/10(IQ{iq}レベル)\n"
         footer += f"\n※IQはお遊びの目安です。(Powered by {quiz.model})"
+    footer += "\n💡 /quizadd でオリジナルの問題を追加できるよ！"
     embed = discord.Embed(
         color=discord.Color.blue(),
         title="🧠 今日のクイズ",
