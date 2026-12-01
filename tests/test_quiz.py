@@ -240,6 +240,38 @@ def test_quota_error_of_every_generation_model_stops_the_run():
     assert generate.await_count == len(gemini.GEMINI_MODELS)
 
 
+@pytest.mark.parametrize(
+    "errors",
+    [
+        # 先のモデルの429が、最後のモデルの503に隠れる場合(2026年12月2日に実際に起きた)
+        [APIError("limit", status_code=429), APIError("overloaded", status_code=503)],
+        [APIError("overloaded", status_code=503)] * 2,
+        [APIError("timeout")] * 2,
+    ],
+)
+def test_saving_quota_stops_when_no_model_can_generate(errors):
+    with patch("libs.gemini._generate_with_model", new=AsyncMock(side_effect=errors)) as generate:
+        result = quiz.create_quiz(models=gemini.PREFERRED_MODELS, save_quota=True)
+        assert asyncio.run(result) is None
+
+    assert generate.await_count == len(gemini.PREFERRED_MODELS)
+
+
+def test_overloaded_models_are_retried_unless_saving_quota():
+    error = APIError("overloaded", status_code=503)
+    with patch("libs.gemini._generate_with_model", new=AsyncMock(side_effect=error)) as generate:
+        assert asyncio.run(quiz.create_quiz()) is None
+
+    assert generate.await_count == quiz.MAX_ATTEMPTS * len(gemini.GEMINI_MODELS)
+
+
+def test_saving_quota_limits_rejected_quizzes():
+    api = FakeApi(is_wrong=0.9)
+
+    assert _run(api, genre="地理", save_quota=True) is None
+    assert len(api.generated) == quiz.SAVING_MAX_ATTEMPTS == 2
+
+
 def test_other_api_errors_do_not_stop_the_run():
     api = FakeApi(decision_error=APIError("bad request", status_code=400))
 

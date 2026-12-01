@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 STOCK_TARGET = 7
 # 作り置きがこの数より少なければ、軽量モデルも使い、この数になるまで続けて作る。
 STOCK_LOW = 3
+# 作り置きが STOCK_LOW 問以上あれば、この時間ごと(0時から数える)にだけ補充する。
+# 上位モデルの無料枠(モデルごとに1日20回。日本時間の17時、夏時間は16時にリセット)を、
+# 翌朝の雑学にも残すため。起動時刻から数えないので、再起動しても補充する時間帯は変わらない
+# (補充する時間帯に再起動すると、その分は増える)。
+STOCK_INTERVAL_HOURS = 2
 
 # クイズの出題を始める日。この日より前には自動で出題しない。
 FIRST_QUIZ_DATE = date(2026, 12, 2)
@@ -160,19 +165,26 @@ class Quiz(commands.Cog):
         return None
 
     async def prepare_quiz(
-        self, quiz_date: str, *, models: Sequence[str] | None = None, timeout: float = 60
+        self,
+        quiz_date: str,
+        *,
+        models: Sequence[str] | None = None,
+        timeout: float = 60,
+        save_quota: bool = False,
     ) -> QuizData | None:
         """quiz_date のクイズを作って保存する(投稿はしない)。用意できなければNoneを返す。
 
         すでに保存されていれば、新しく作らずにそれを返す。
         quiz_date は、作り置きでは「stock-」で始まるID、/quizpost では出題日に番号を付けたID。
-        models と timeout は create_quiz を参照。
+        models と timeout、save_quota は create_quiz を参照。
         """
         async with self._lock:
             stored, recent = await asyncio.to_thread(_load, quiz_date)
             if stored:
                 return stored.quiz
-            quiz = await create_quiz(recent, models=models, timeout=timeout)
+            quiz = await create_quiz(
+                recent, models=models, timeout=timeout, save_quota=save_quota
+            )
             if quiz is not None:
                 await asyncio.to_thread(_save, quiz_date, quiz)
             return quiz
@@ -297,26 +309,33 @@ class Quiz(commands.Cog):
 
     @tasks.loop(hours=1)
     async def fill_stock(self):
-        """作り置きが STOCK_TARGET 問になるまで、1時間ごとに問題を作る。
+        """作り置きが STOCK_TARGET 問になるまで問題を作る(1時間ごとに確認する)。
 
-        余裕があるうちは上位モデルだけで1問ずつ作り、少なくなったら軽量モデルも使って続けて作る。
+        余裕があるうちは、STOCK_INTERVAL_HOURS 時間ごとに、上位モデルだけで利用回数を節約しながら
+        1問ずつ作る。少なくなったら、1時間ごとに軽量モデルも使って続けて作る。
         朝の投稿で雑学を作る時間と重ならないように、6〜7時台は始めない。
         ユーザーが投稿した問題が残っている間は、Geminiでは作らない。
         """
-        if now_jst().hour in (6, 7):
+        hour = now_jst().hour
+        if hour in (6, 7):
             return
         try:
             while (
                 count := await asyncio.to_thread(_count_waiting, quiz_db.STOCK_PREFIX)
             ) < STOCK_TARGET:
+                is_low = count < STOCK_LOW
+                if not is_low and hour % STOCK_INTERVAL_HOURS:
+                    return
                 user_count = await asyncio.to_thread(_count_waiting, quiz_db.USER_PREFIX)
                 if user_count:
                     logger.info("Quiz stock: paused (%d user quizzes waiting)", user_count)
                     return
-                is_low = count < STOCK_LOW
                 stock_id = f"{quiz_db.STOCK_PREFIX}{now_jst():%Y%m%d%H%M%S%f}"
                 quiz = await self.prepare_quiz(
-                    stock_id, models=None if is_low else PREFERRED_MODELS, timeout=180
+                    stock_id,
+                    models=None if is_low else PREFERRED_MODELS,
+                    timeout=180,
+                    save_quota=not is_low,
                 )
                 result = "added 1 quiz" if quiz else "failed to add a quiz"
                 logger.info("Quiz stock: %s (before: %d/%d)", result, count, STOCK_TARGET)

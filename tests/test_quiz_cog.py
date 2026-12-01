@@ -8,7 +8,7 @@ import pytest
 
 from cogs.quiz import Quiz as QuizCog
 from cogs.quiz import STOCK_LOW, STOCK_TARGET, QuizTest, _add_user_quiz, is_production
-from libs import quiz_db
+from libs import quiz_db, trivia
 from libs.fallback_quizzes import _ENTRIES, get_fallback_quizzes
 from libs.gemini import PREFERRED_MODELS
 from libs.quiz import (
@@ -17,6 +17,7 @@ from libs.quiz import (
     MAX_CHOICE_CHARS,
     MAX_EXPLANATION_CHARS,
     MAX_QUESTION_CHARS,
+    SAVING_MAX_ATTEMPTS,
     Quiz,
     make_user_quiz,
 )
@@ -332,7 +333,7 @@ def test_prepare_creates_only_one_quiz_and_does_not_post_it():
     results, create = _prepare(times=2)
 
     assert results == [QUIZ, QUIZ]
-    create.assert_awaited_once_with([], models=None, timeout=60)
+    create.assert_awaited_once_with([], models=None, timeout=60, save_quota=False)
     with quiz_db.connect() as conn:
         assert quiz_db.get_quiz(conn, _today()).message_id is None
 
@@ -808,9 +809,13 @@ def _fill_stock(count, results, hour=12):
     ):
         asyncio.run(QuizCog.fill_stock.coro(_cog()))
     with quiz_db.connect() as conn:
-        return quiz_db.count_waiting(conn, quiz_db.STOCK_PREFIX), [
-            c.kwargs["models"] for c in create.await_args_list
-        ]
+        stock = quiz_db.count_waiting(conn, quiz_db.STOCK_PREFIX)
+    models = [c.kwargs["models"] for c in create.await_args_list]
+    # 上位モデルだけで作るときは、利用回数も節約する
+    assert [c.kwargs["save_quota"] for c in create.await_args_list] == [
+        m == PREFERRED_MODELS for m in models
+    ]
+    return stock, models
 
 
 def test_empty_stock_is_filled_quickly_with_all_models():
@@ -822,6 +827,26 @@ def test_empty_stock_is_filled_quickly_with_all_models():
 
 def test_enough_stock_is_filled_slowly_with_better_models():
     assert _fill_stock(STOCK_LOW, [True]) == (STOCK_LOW + 1, [PREFERRED_MODELS])
+
+
+def test_enough_stock_is_filled_only_every_two_hours():
+    hours = [h for h in range(24) if _fill_hour_uses_gemini(h, STOCK_LOW)]
+
+    assert hours == [0, 2, 4, 8, 10, 12, 14, 16, 18, 20, 22]
+    # 枠のリセット(夏時間なら16時)から翌朝までの最大回数。朝の雑学(最大3回)の分が残る
+    runs = [h for h in hours if h >= 16 or h < 7]
+    assert len(runs) * SAVING_MAX_ATTEMPTS + trivia.MAX_ATTEMPTS <= 20
+
+
+def test_low_stock_is_filled_every_hour():
+    hours = [h for h in range(24) if _fill_hour_uses_gemini(h, STOCK_LOW - 1)]
+
+    assert hours == [h for h in range(24) if h not in (6, 7)]
+
+
+def _fill_hour_uses_gemini(hour, count):
+    with patch("cogs.quiz._count_waiting", side_effect=lambda p: count * (p == "stock-")):
+        return bool(_fill_stock(0, [False], hour=hour)[1])
 
 
 def test_filling_stops_after_a_failure_until_the_next_hour():

@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 # 検証に通らなかった場合に問題を作り直す最大回数(初回を含む)
 MAX_ATTEMPTS = 3
+# 利用回数を節約するとき(create_quiz の save_quota)の最大回数
+SAVING_MAX_ATTEMPTS = 2
 # noulの確率(yesである確率)がこの値以上なら「問題あり」として却下する。
 REJECT_THRESHOLD = 0.3
 # 正解を伏せて判定モデルに解かせ、別の選択肢をこの確率以上で選んだら却下する。
@@ -382,12 +384,15 @@ async def create_quiz(
     *,
     models: Sequence[str] | None = None,
     timeout: float = 60,
+    save_quota: bool = False,
 ) -> Quiz | None:
     """検証に通ったクイズを返す。用意できなければNoneを返す。
 
     雑学と違って成績に影響するため、検証できなかった問題は出さない。
     recent は最近の (ジャンル, 問題文) を新しい順に並べたもの。似た出題を避けるために使う。
     models と timeout は、問題の生成に使うモデルと、1モデルあたりの待ち時間(秒)。
+    save_quota なら、作り直しを減らし、どのモデルでも生成できなければすぐにやめる。
+    無料枠は上位モデルごとに1日20回で、503などのエラーも回数に入るため。
     """
     if not gemini_decision.is_configured():
         logger.error("GEMINI_API_KEY is not set")
@@ -402,16 +407,24 @@ async def create_quiz(
     difficulty = random.choice(list(DIFFICULTY_GUIDES))
     is_subculture = choose_is_subculture(recent_genres)
 
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    max_attempts = SAVING_MAX_ATTEMPTS if save_quota else MAX_ATTEMPTS
+    for attempt in range(1, max_attempts + 1):
         genre = choose_genre(is_subculture, recent_genres)
         try:
-            draft, model = await gemini.generate(
-                build_prompt(genre, difficulty, recent_questions),
-                parse_quiz,
-                json_schema=QUIZ_SCHEMA,
-                timeout=timeout,
-                models=models,
-            )
+            try:
+                draft, model = await gemini.generate(
+                    build_prompt(genre, difficulty, recent_questions),
+                    parse_quiz,
+                    json_schema=QUIZ_SCHEMA,
+                    timeout=timeout,
+                    models=models,
+                )
+            except Exception:
+                if not save_quota:
+                    raise
+                # 最後のモデルが503だと、ほかのモデルの429には気づけないので、理由を問わずやめる。
+                logger.exception("No Gemini model could generate a quiz; giving up for now")
+                return None
             problems = await find_problems(draft, genre)
             if not problems and genre not in UNSOURCED_GENRES:
                 # 判定モデルだけの確認に通ったら、Wikipediaの記事とも照らし合わせる。
