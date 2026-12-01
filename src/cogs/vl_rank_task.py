@@ -3,18 +3,22 @@ import logging
 import os
 import random
 import sqlite3
+from datetime import date
 
 import discord
 import httpx
 from discord.ext import commands, tasks
 
 from cogs import valorant_api
+from libs.morning import MORNING_TIMES, is_posted_today
 from libs.utils import now_jst
 
 logger = logging.getLogger(__name__)
 
 CHANNEL_ID = 924924594706583562
 DB_PATH = "/data/takohachi.db"
+# 投稿の色。今日の投稿をしたかの確認にも使うので、ほかの投稿では使わない。
+EMBED_COLOR = discord.Color.purple()
 
 # fetch()の戻り値のうち、前日の基準(yesterday_season)がまだ記録されていない
 # ため差分計算ができなかったことを示すセンチネル。
@@ -75,6 +79,10 @@ VALORANT_TOKEN = os.environ["VALORANT_TOKEN"]
 
 
 class RankTasks(commands.Cog):
+    # 最後に処理を始めた(または投稿済みと確認した)日。2回目は、1回目で更新した記録と比べて
+    # 「誰もプレイしていない」と誤って投稿してしまうため、同じ日に2回は処理しない。
+    _handled_date: date | None = None
+
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.printer.start()
@@ -82,17 +90,25 @@ class RankTasks(commands.Cog):
     def cog_unload(self):
         self.printer.cancel()
 
-    @tasks.loop(seconds=600.0)
+    @tasks.loop(time=MORNING_TIMES)
     async def printer(self):
-        now = now_jst()
-        if now.hour == 7 and now.minute <= 9:
-            try:
-                await self._post_daily_ranking(self.bot.get_channel(CHANNEL_ID))
-            except Exception:
-                # discord.HTTPExceptionなどtasks.loopの自動リトライ対象外の例外が
-                # ここで発生するとループ自体が停止し、二度と朝の投稿が行われなく
-                # なるため、ここで捕まえて次回ループを継続させる。
-                logger.exception("Failed to post daily valorant ranking")
+        today = now_jst()
+        if self._handled_date == today.date():
+            return
+        is_posted = await is_posted_today(
+            self.bot, CHANNEL_ID, today, lambda embed: embed.color == EMBED_COLOR
+        )
+        self._handled_date = today.date()
+        if is_posted:
+            return
+
+        try:
+            await self._post_daily_ranking(self.bot.get_channel(CHANNEL_ID))
+        except Exception:
+            # discord.HTTPExceptionなどtasks.loopの自動リトライ対象外の例外が
+            # ここで発生するとループ自体が停止し、二度と朝の投稿が行われなく
+            # なるため、ここで捕まえて次回ループを継続させる。
+            logger.exception("Failed to post daily valorant ranking")
 
     async def _post_daily_ranking(self, channel):
         # 投稿の度にシーズン(Act)情報を最新化する
@@ -287,7 +303,7 @@ class RankTasks(commands.Cog):
             def build_embed(description: str) -> discord.Embed:
                 embed = discord.Embed()
                 embed.set_footer(text=valorant_api.season_txt)
-                embed.color = discord.Color.purple()
+                embed.color = EMBED_COLOR
                 embed.description = description
                 return embed
 

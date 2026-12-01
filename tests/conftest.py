@@ -6,5 +6,6 @@ for name, value in {
     "PREFIX": "!!",
     "GUILD_ID": "1",
     "REBOOT_LOG_CHANNEL_ID": "1",
+    "VALORANT_TOKEN": "test-valorant-token",
 }.items():
     os.environ.setdefault(name, value)
