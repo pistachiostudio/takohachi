@@ -31,6 +31,23 @@ create table if not exists quiz_answers (
     answered_at text not null default current_timestamp,
     primary key (quiz_date, user_id)
 );
+-- 問題ごとの成績。回答から毎回計算するので、元のデータとずれない。
+-- まだ誰も答えていない問題の accuracy(正答率。0〜1)は null になる。
+create view if not exists quiz_results as
+select
+    q.quiz_date,
+    q.genre,
+    q.difficulty,
+    q.question,
+    json_extract(q.choices, '$[' || q.correct || ']') as correct_answer,
+    q.explanation,
+    count(a.user_id) as answer_count,
+    coalesce(sum(a.is_correct), 0) as correct_count,
+    avg(a.is_correct) as accuracy,
+    q.voided
+from quizzes q
+left join quiz_answers a on a.quiz_date = q.quiz_date
+group by q.quiz_date;
 """
 
 
@@ -42,8 +59,7 @@ class StoredQuiz(NamedTuple):
 
 class AnswerResult(NamedTuple):
     stored: StoredQuiz
-    choice: int  # 記録されている回答。回答済みなら、今回ではなく最初に選んだもの
-    is_new: bool
+    is_new: bool  # 今回の回答を記録したか。すでに回答済みならFalse
 
 
 def connect() -> closing[sqlite3.Connection]:
@@ -106,7 +122,7 @@ def recent_quizzes(conn: sqlite3.Connection, limit: int = 30) -> list[tuple[str,
 def record_answer(
     conn: sqlite3.Connection, quiz_date: str, user_id: int, choice: int
 ) -> AnswerResult | None:
-    """回答を記録する。回答済みなら何も変えず、最初の回答を返す。問題がなければNone。"""
+    """回答を記録する。回答済みなら何も変えない。問題がなければNone。"""
     stored = get_quiz(conn, quiz_date)
     if stored is None:
         return None
@@ -116,13 +132,7 @@ def record_answer(
             "values (?, ?, ?, ?) on conflict do nothing",
             (quiz_date, str(user_id), choice, int(choice == stored.quiz.correct)),
         )
-    if cur.rowcount:
-        return AnswerResult(stored, choice, True)
-    first_choice = conn.execute(
-        "select choice from quiz_answers where quiz_date = ? and user_id = ?",
-        (quiz_date, str(user_id)),
-    ).fetchone()[0]
-    return AnswerResult(stored, first_choice, False)
+    return AnswerResult(stored, bool(cur.rowcount))
 
 
 def get_stats(conn: sqlite3.Connection, user_id: int) -> tuple[int, int]:

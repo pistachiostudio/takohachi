@@ -56,8 +56,10 @@ def test_first_answer_is_final():
         first = quiz_db.record_answer(conn, DAY, 42, 0)
         second = quiz_db.record_answer(conn, DAY, 42, 1)
 
-        assert (first.choice, first.is_new) == (0, True)
-        assert (second.choice, second.is_new) == (0, False)
+        assert first.is_new is True
+        assert second.is_new is False
+        saved = conn.execute("select choice from quiz_answers").fetchall()
+        assert saved == [(0,)]
         assert quiz_db.get_stats(conn, 42) == (0, 1)
 
 
@@ -83,6 +85,49 @@ def test_stats_are_per_user_and_skip_voided_quizzes():
         assert quiz_db.get_stats(conn, 99) == (0, 1)
 
 
+def _results():
+    with quiz_db.connect() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("select * from quiz_results order by quiz_date").fetchall()
+        return [dict(row) for row in rows]
+
+
+def test_results_show_every_quiz_with_its_accuracy():
+    _save()
+    _save("2026-12-02")
+    with quiz_db.connect() as conn:
+        for user_id, choice in ((1, 1), (2, 1), (3, 1), (4, 0)):
+            quiz_db.record_answer(conn, DAY, user_id, choice)
+
+    answered, unanswered = _results()
+
+    assert (answered["question"], answered["correct_answer"]) == ("一番高い山は？", "富士山")
+    assert (answered["answer_count"], answered["correct_count"]) == (4, 3)
+    assert answered["accuracy"] == 0.75
+    # 誰も答えていない問題は「正答率0%」と区別する
+    assert (unanswered["answer_count"], unanswered["correct_count"]) == (0, 0)
+    assert unanswered["accuracy"] is None
+
+
+def test_results_keep_voided_quiz_with_a_flag():
+    _save()
+    with quiz_db.connect() as conn:
+        quiz_db.void_quiz(conn, DAY)
+
+    assert [row["voided"] for row in _results()] == [1]
+
+
+def test_results_are_added_to_an_existing_db_without_losing_answers():
+    # ビューを追加する前のバージョンで作ったDB
+    _save()
+    with quiz_db.connect() as conn:
+        quiz_db.record_answer(conn, DAY, 42, 1)
+        conn.execute("drop view quiz_results")
+        conn.commit()
+
+    assert [row["correct_count"] for row in _results()] == [1]
+
+
 # --- 表示とボタン ---
 
 
@@ -100,16 +145,16 @@ def test_longest_quiz_fits_in_discord_limits():
         choices=[str(i) + "あ" * (MAX_CHOICE_CHARS - 1) for i in range(4)],
         explanation="あ" * MAX_EXPLANATION_CHARS,
     )
-    result = quiz_db.AnswerResult(quiz_db.StoredQuiz(quiz, None, True), 0, False)
+    stored = quiz_db.StoredQuiz(quiz, None, True)
 
     assert len(build_quiz_embed(quiz).description) <= 4096
-    assert len(build_result_embed(result).description) <= 4096
+    assert len(build_result_embed(stored, 0).description) <= 4096
 
 
 def test_result_embed_mentions_voided_quiz():
-    result = quiz_db.AnswerResult(quiz_db.StoredQuiz(QUIZ, "1", True), 1, True)
+    stored = quiz_db.StoredQuiz(QUIZ, "1", True)
 
-    assert "集計対象外" in build_result_embed(result).description
+    assert "集計対象外" in build_result_embed(stored, 1).description
 
 
 def _press(choice, user_id=42):
@@ -150,15 +195,14 @@ def test_button_replies_privately_with_result_and_explanation():
     assert "解説文" in embed.description
 
 
-def test_second_press_shows_the_first_answer():
+def test_second_press_only_says_already_answered():
     _save()
-    _press(0)
+    _press(1)
 
-    embed = _press(1).kwargs["embed"]
-
-    assert "不正解" in embed.title
-    assert "回答済み" in embed.description
-    assert "**あなたの回答:** 1. 北岳" in embed.description
+    for choice in (1, 0):
+        call = _press(choice)
+        assert call.args == ("本日のクイズにはもう回答済みです",)
+        assert "embed" not in call.kwargs
 
 
 def test_answer_is_hidden_when_saving_fails():

@@ -34,16 +34,15 @@ def build_quiz_embed(quiz: Quiz) -> discord.Embed:
     return embed
 
 
-def build_result_embed(result: quiz_db.AnswerResult) -> discord.Embed:
-    quiz = result.stored.quiz
-    is_correct = result.choice == quiz.correct
-    lines = []
-    if not result.is_new:
-        lines.append("⚠ この問題には回答済みです。回答は変更できません。\n")
-    lines.append(f"**あなたの回答:** {result.choice + 1}. {quiz.choices[result.choice]}")
-    lines.append(f"**正解:** {quiz.correct + 1}. {quiz.choices[quiz.correct]}")
-    lines.append(f"### 📖 解説\n{quiz.explanation}")
-    if result.stored.voided:
+def build_result_embed(stored: quiz_db.StoredQuiz, choice: int) -> discord.Embed:
+    quiz = stored.quiz
+    is_correct = choice == quiz.correct
+    lines = [
+        f"**あなたの回答:** {choice + 1}. {quiz.choices[choice]}",
+        f"**正解:** {quiz.correct + 1}. {quiz.choices[quiz.correct]}",
+        f"### 📖 解説\n{quiz.explanation}",
+    ]
+    if stored.voided:
         lines.append("\n※この問題は集計対象外のため、成績には含まれません。")
     return discord.Embed(
         color=discord.Color.green() if is_correct else discord.Color.red(),
@@ -105,7 +104,13 @@ class QuizButton(
                 ":warning: この問題のデータが見つかりませんでした。", ephemeral=True
             )
             return
-        await interaction.followup.send(embed=build_result_embed(result), ephemeral=True)
+        if not result.is_new:
+            # 正誤や解説も出すと、今押したボタンの結果に見えてしまうため、この一文だけにする。
+            await interaction.followup.send("本日のクイズにはもう回答済みです", ephemeral=True)
+            return
+        await interaction.followup.send(
+            embed=build_result_embed(result.stored, self.choice), ephemeral=True
+        )
 
 
 def build_quiz_view(quiz_date: str) -> discord.ui.View:
