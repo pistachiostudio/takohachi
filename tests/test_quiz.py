@@ -1,5 +1,6 @@
 import asyncio
 import json
+import random
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -80,10 +81,10 @@ def check_facts():
 
 
 def _run(api, *args, genre=None, **kwargs):
-    genres = [genre] if genre else quiz.GENRES
+    choose = quiz.choose_genre if genre is None else lambda *_: genre
     with (
         patch("libs.http_client.HTTPClient.post", new=AsyncMock(side_effect=api.post)),
-        patch("libs.quiz.GENRES", genres),
+        patch("libs.quiz.choose_genre", new=choose),
     ):
         return asyncio.run(quiz.create_quiz(*args, **kwargs))
 
@@ -277,14 +278,72 @@ def test_returns_none_without_key(monkeypatch):
 
 
 def test_prompt_avoids_recent_questions_and_genres():
-    recent = [(genre, f"過去問{i}") for i, genre in enumerate(quiz.GENRES[:10])]
+    # 両方のグループのジャンルを混ぜる
+    used = [*quiz.SUBCULTURE_GENRES[:5], *quiz.OTHER_GENRES[:5]]
+    recent = [(genre, f"過去問{i}") for i, genre in enumerate(used)]
     api = FakeApi()
 
     result = _run(api, recent)
 
     prompt = api.generated[0][1]["contents"][0]["parts"][0]["text"]
     assert "過去問0" in prompt and "過去問9" in prompt
-    assert result.genre not in quiz.GENRES[:10]
+    assert result.genre not in used
+
+
+# --- サブカルチャー系の割合 ---
+
+
+def test_genres_never_run_out():
+    for group in (quiz.SUBCULTURE_GENRES, quiz.OTHER_GENRES):
+        assert len(group) > quiz.RECENT_GENRES
+        recent = group[: quiz.RECENT_GENRES]
+        assert quiz.choose_genre(group is quiz.SUBCULTURE_GENRES, recent) not in recent
+    assert len(set(quiz.GENRES)) == len(quiz.GENRES)
+    assert set(quiz.OTHER_GENRES) >= quiz.UNSOURCED_GENRES
+
+
+@pytest.mark.parametrize(
+    ("subculture", "others", "chance"),
+    [(0, 0, 0.5), (5, 5, 0.5), (3, 7, 0.7), (7, 3, 0.3), (0, 10, 0.8), (10, 0, 0.2), (1, 0, 0.2)],
+)
+def test_chance_follows_recent_ratio(subculture, others, chance):
+    recent = quiz.SUBCULTURE_GENRES[:subculture] + quiz.OTHER_GENRES[:others]
+
+    with patch("libs.quiz.random.random", return_value=chance - 0.01):
+        assert quiz.choose_is_subculture(recent)
+    with patch("libs.quiz.random.random", return_value=chance + 0.01):
+        assert not quiz.choose_is_subculture(recent)
+
+
+# (サブカルチャー系, それ以外)が、1回の作成で検証に通る確率
+@pytest.mark.parametrize("pass_rates", [(1.0, 1.0), (0.6, 0.9), (0.9, 0.6)])
+def test_about_half_of_the_quizzes_are_subculture(pass_rates):
+    random.seed(0)
+    history: list[str] = []  # 新しい順
+    while len(history) < 3000:
+        is_subculture = quiz.choose_is_subculture(history)
+        genre = quiz.choose_genre(is_subculture, history)
+        assert genre not in history[: quiz.RECENT_GENRES]
+        if random.random() < pass_rates[0 if is_subculture else 1]:
+            history.insert(0, genre)
+
+    ratio = sum(genre in quiz.SUBCULTURE_GENRES for genre in history) / len(history)
+    assert 0.4 < ratio < 0.6
+
+
+@pytest.mark.parametrize("is_subculture", [True, False])
+def test_group_stays_the_same_across_retries(is_subculture):
+    api = FakeApi(is_wrong=0.9)
+    with patch(
+        "libs.quiz.choose_is_subculture", side_effect=[is_subculture] + [not is_subculture] * 5
+    ):
+        _run(api)
+
+    group = quiz.SUBCULTURE_GENRES if is_subculture else quiz.OTHER_GENRES
+    prompts = [body["contents"][0]["parts"][0]["text"] for _, body in api.generated]
+    genres = [p.split("ジャンル: ")[1].splitlines()[0] for p in prompts]
+    assert len(genres) == quiz.MAX_ATTEMPTS
+    assert set(genres) <= set(group)
 
 
 def test_difficulty_stays_the_same_across_retries():

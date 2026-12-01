@@ -30,13 +30,25 @@ MAX_CHOICE_CHARS = 150
 MAX_EXPLANATION_CHARS = 1000
 MAX_SEARCH_TERMS = 4
 
-GENRES = [
-    "日本史", "世界史", "地理", "物理", "化学", "生物", "宇宙", "数学", "論理パズル",
-    "日本語・漢字", "英語", "ことわざ・慣用句", "文学", "哲学", "美術", "音楽", "映画",
-    "アニメ・漫画", "ゲーム", "スポーツ", "料理・食文化", "動物", "植物", "人体・医学",
-    "心理学", "経済", "法律・政治", "IT・プログラミング", "発明・テクノロジー", "建築",
-    "乗り物", "神話・宗教", "世界の文化", "一般常識",
+# 最近この数の問題で使ったジャンルは選ばない。サブカルチャー系とそれ以外のどちらも、
+# ジャンルの数をこれより多くして、選べるジャンルがなくならないようにする。
+RECENT_GENRES = 10
+# 映画・音楽・文芸・アニメなどのサブカルチャー系のジャンル
+SUBCULTURE_GENRES = [
+    "文学", "ミステリー・SF小説", "絵本・児童文学", "邦画", "洋画", "テレビドラマ", "特撮",
+    "アニメ", "漫画", "ゲーム", "邦楽", "洋楽", "クラシック音楽",
 ]  # fmt: skip
+OTHER_GENRES = [
+    "日本史", "世界史", "地理", "物理", "化学", "生物", "宇宙", "数学", "論理パズル",
+    "日本語・漢字", "英語", "ことわざ・慣用句", "哲学", "美術", "スポーツ", "料理・食文化",
+    "動物", "植物", "人体・医学", "心理学", "経済", "法律・政治", "IT・プログラミング",
+    "発明・テクノロジー", "建築", "乗り物", "神話・宗教", "世界の文化", "一般常識",
+]  # fmt: skip
+GENRES = [*SUBCULTURE_GENRES, *OTHER_GENRES]
+# サブカルチャー系の割合の目安。検証の通りやすさが違っても近づくように、最近の割合に合わせて
+# 選ぶ確率を変える。どちらかが通らないときに作成が止まらないように、確率には上限と下限がある。
+SUBCULTURE_RATIO = 0.5
+MIN_GROUP_CHANCE = 0.2
 
 # 難易度(1〜10)ごとの目安。プロンプトと判定モデルの両方で使う。
 DIFFICULTY_GUIDES = {
@@ -62,6 +74,8 @@ QUIZ_PROMPT = (
     "- 難易度は必ず守ること。簡単すぎても難しすぎてもいけない。\n"
     "- 確実に裏付けのある事実だけを使い、正解が1つに決まる問題にすること。"
     "諸説ある話や、時期によって答えが変わる話は避けること。\n"
+    "- 小説・映画・音楽・アニメなどの作品を扱う問題では、作者・登場人物・発表年などのはっきり"
+    "確認できる事実を問い、登場人物の心情や作品のテーマなど、解釈が分かれることは問わないこと。\n"
     "- 計算や推理が必要な問題は、答えを自分で検算してから出すこと。\n"
     "- 間違いの選択肢は、もっともらしいが明らかに誤りといえるものにすること。"
     "「すべて正しい」「該当なし」のような選択肢は使わないこと。\n"
@@ -269,6 +283,22 @@ def parse_quiz(text: str) -> _Draft:
     )
 
 
+def choose_is_subculture(recent_genres: list[str]) -> bool:
+    """次の問題をサブカルチャー系にするかを、最近の割合が目安に近づくように選ぶ。"""
+    latest = recent_genres[:RECENT_GENRES]
+    if not latest:
+        return random.random() < SUBCULTURE_RATIO
+    ratio = sum(genre in SUBCULTURE_GENRES for genre in latest) / len(latest)
+    chance = SUBCULTURE_RATIO + (SUBCULTURE_RATIO - ratio)
+    return random.random() < min(max(chance, MIN_GROUP_CHANCE), 1 - MIN_GROUP_CHANCE)
+
+
+def choose_genre(is_subculture: bool, recent_genres: list[str]) -> str:
+    """サブカルチャー系かそれ以外から、最近使っていないジャンルを選ぶ。"""
+    group = SUBCULTURE_GENRES if is_subculture else OTHER_GENRES
+    return random.choice([g for g in group if g not in recent_genres[:RECENT_GENRES]])
+
+
 def build_prompt(genre: str, difficulty: int, recent_questions: list[str]) -> str:
     avoid = ""
     if recent_questions:
@@ -364,14 +394,16 @@ async def create_quiz(
         return None
 
     recent = recent or []
-    recent_genres = {genre for genre, _ in recent[:10]}
+    recent_genres = [genre for genre, _ in recent]
     recent_questions = [question for _, question in recent]
     # 難易度はAIに任せると中くらいに偏るため、コード側で均等に選ぶ。
     # 作り直しのたびに選び直すと、検証に通りやすい簡単な問題に偏るため、1回だけ選ぶ。
+    # サブカルチャー系にするかどうかも、同じ理由で1回だけ選ぶ。
     difficulty = random.choice(list(DIFFICULTY_GUIDES))
+    is_subculture = choose_is_subculture(recent_genres)
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        genre = random.choice([g for g in GENRES if g not in recent_genres])
+        genre = choose_genre(is_subculture, recent_genres)
         try:
             draft, model = await gemini.generate(
                 build_prompt(genre, difficulty, recent_questions),
