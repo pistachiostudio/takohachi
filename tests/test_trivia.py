@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from tenacity import wait_none
 
-from libs import gemini_decision, trivia
+from libs import gemini, gemini_decision, trivia
 from libs.http_client import APIError
 
 
@@ -29,14 +29,16 @@ def _keys(monkeypatch):
 
 
 def _run(post_side_effect):
-    with patch("libs.trivia.HTTPClient.post", new=AsyncMock(side_effect=post_side_effect)) as m:
+    with patch(
+        "libs.http_client.HTTPClient.post", new=AsyncMock(side_effect=post_side_effect)
+    ) as m:
         return asyncio.run(trivia.get_trivia()), m
 
 
 def test_returns_trivia_when_verification_passes():
     result, post = _run([_gemini("良い雑学"), _noul()])
 
-    assert result == trivia.Trivia("良い雑学", trivia.GEMINI_MODELS[0], truth=1.0)
+    assert result == trivia.Trivia("良い雑学", gemini.GEMINI_MODELS[0], truth=1.0)
     assert post.await_count == 2
 
 
@@ -50,7 +52,7 @@ def test_regenerates_when_rejected():
         ]
     )
 
-    assert result == trivia.Trivia("直った雑学", trivia.GEMINI_MODELS[0], truth=1.0)
+    assert result == trivia.Trivia("直った雑学", gemini.GEMINI_MODELS[0], truth=1.0)
     assert post.await_count == 4
 
 
@@ -67,7 +69,7 @@ def test_fallback_after_max_attempts():
 def test_posts_unverified_when_decision_fails():
     result, _ = _run([_gemini("未検証の雑学"), RuntimeError("decision down")])
 
-    assert result == trivia.Trivia("未検証の雑学", trivia.GEMINI_MODELS[0])
+    assert result == trivia.Trivia("未検証の雑学", gemini.GEMINI_MODELS[0])
 
 
 def test_verification_uses_decisions_api():
@@ -90,7 +92,7 @@ def test_truncated_output_falls_back_to_next_model():
         [_gemini("途中で", finish_reason="MAX_TOKENS"), _gemini("完全な雑学"), _noul()]
     )
 
-    assert result == trivia.Trivia("完全な雑学", trivia.GEMINI_MODELS[1], truth=1.0)
+    assert result == trivia.Trivia("完全な雑学", gemini.GEMINI_MODELS[1], truth=1.0)
     assert post.await_count == 3
 
 
@@ -101,16 +103,16 @@ def test_primary_model_failure_falls_back_within_one_generate_call():
         [APIError("overloaded", status_code=503), _gemini("フォールバックの雑学"), _noul()]
     )
 
-    assert result == trivia.Trivia("フォールバックの雑学", trivia.GEMINI_MODELS[1], truth=1.0)
+    assert result == trivia.Trivia("フォールバックの雑学", gemini.GEMINI_MODELS[1], truth=1.0)
     assert post.await_count == 3
     urls = [call.args[0] for call in post.await_args_list]
-    assert trivia.GEMINI_MODELS[0] in urls[0]
-    assert trivia.GEMINI_MODELS[1] in urls[1]
+    assert gemini.GEMINI_MODELS[0] in urls[0]
+    assert gemini.GEMINI_MODELS[1] in urls[1]
 
 
 def test_three_models_configured_newest_first():
     # 障害時、より軽量/実績のあるモデルへ段階的にフォールバックする構成になっている
-    assert trivia.GEMINI_MODELS == [
+    assert gemini.GEMINI_MODELS == [
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
@@ -121,12 +123,12 @@ def test_all_models_failing_is_one_outer_attempt():
     # 全モデルが失敗しても、get_trivia の外側ループは1回消費するだけ(多重リトライしない)
     responses = []
     for _ in range(trivia.MAX_ATTEMPTS):
-        responses += [APIError("overloaded", status_code=503) for _ in trivia.GEMINI_MODELS]
+        responses += [APIError("overloaded", status_code=503) for _ in gemini.GEMINI_MODELS]
 
     result, post = _run(responses)
 
     assert result == trivia.Trivia(trivia.FALLBACK_MESSAGE)
-    assert post.await_count == trivia.MAX_ATTEMPTS * len(trivia.GEMINI_MODELS)
+    assert post.await_count == trivia.MAX_ATTEMPTS * len(gemini.GEMINI_MODELS)
 
 
 def test_fallback_without_gemini_key(monkeypatch):
@@ -180,7 +182,7 @@ def test_transient_decision_error_is_retried(monkeypatch):
 
     result, post = _run([_gemini("雑学"), APIError("overloaded", status_code=529), _noul()])
 
-    assert result == trivia.Trivia("雑学", trivia.GEMINI_MODELS[0], truth=1.0)
+    assert result == trivia.Trivia("雑学", gemini.GEMINI_MODELS[0], truth=1.0)
     assert post.await_count == 3
 
 
@@ -189,7 +191,7 @@ def test_non_transient_error_is_not_retried(monkeypatch):
 
     result, post = _run([_gemini("雑学"), APIError("unauthorized", status_code=401)])
 
-    assert result == trivia.Trivia("雑学", trivia.GEMINI_MODELS[0])
+    assert result == trivia.Trivia("雑学", gemini.GEMINI_MODELS[0])
     assert post.await_count == 2
 
 
@@ -219,7 +221,7 @@ def test_empty_body_falls_back_to_next_model():
     result, _ = _run([empty, _gemini("本文"), _noul()])
 
     assert result.text == "本文"
-    assert result.model == trivia.GEMINI_MODELS[1]
+    assert result.model == gemini.GEMINI_MODELS[1]
 
 
 def test_prompt_uses_randomly_chosen_category():
@@ -237,7 +239,7 @@ def test_every_category_fills_the_prompt():
 
 
 def test_empty_model_list_raises_clear_error(monkeypatch):
-    monkeypatch.setattr(trivia, "GEMINI_MODELS", [])
+    monkeypatch.setattr(gemini, "GEMINI_MODELS", [])
 
     with pytest.raises(ValueError, match="GEMINI_MODELS"):
         asyncio.run(trivia.generate_trivia())

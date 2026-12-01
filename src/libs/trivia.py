@@ -5,21 +5,9 @@ import os
 import random
 from typing import NamedTuple
 
-from libs import gemini_decision
-from libs.http_client import HTTPClient
+from libs import gemini, gemini_decision
 
 logger = logging.getLogger(__name__)
-
-# 主モデルが失敗したら、この順で次のモデルを1回だけ試す。
-# 429(クォータ超過)はモデルごと・1分単位の制限なので、同じモデルに再試行しても
-# 成功する見込みは薄く、クォータを追加で消費するだけになる。モデルを変えれば
-# 別のクォータ枠になるため、503(一時的な過負荷)にも429にも効く。
-#
-# gemini-4-hydrogen(2026年11月12日リリースのGemini 4の高速版。3.8-flashの後継)を主モデルにする。
-# リリース直後のモデルは需要過多で503が頻発しやすい(2026年9月の3.8-flashでも同様だった)ため、
-# 実績のある3.8-flashと、軽量で別のGPU枠のため影響を受けにくい3.5-flash-liteへ順に落とす。
-# gemini-2.5-flash は2026年12月1日に廃止(3.5-flash-liteへ自動転送)されるため外した。
-GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
 # 検証に通らなかった場合に雑学を作り直す最大回数(初回を含む)
 MAX_ATTEMPTS = 3
@@ -105,48 +93,8 @@ CHECK_QUESTIONS = {
 
 
 async def generate_trivia() -> tuple[str, str]:
-    """Gemini APIで雑学を1つ生成する。(本文, 実際に使ったモデル名) を返す。
-
-    GEMINI_MODELS の先頭から順に1回ずつ試し、最初に成功したものを返す。
-    retry_transient(libs.http_client)はこのパスには適用していない。同じモデルへの
-    多重リトライは、失敗のたびに次のモデルへ切り替えるこの仕組みと二重にかかると、
-    短時間に大量のリクエストが飛んでクォータを消費してしまうため(過去に実際に発生した。
-    詳細は GEMINI_MODELS の説明を参照)。
-    """
-    if not GEMINI_MODELS:
-        raise ValueError("GEMINI_MODELS が空です")
-
-    last_error: Exception | None = None
-    for model in GEMINI_MODELS:
-        try:
-            return await _generate_with_model(model), model
-        except Exception as e:
-            last_error = e
-            logger.warning("Gemini(%s) failed, trying next model: %s", model, e)
-    raise last_error
-
-
-async def _generate_with_model(model: str) -> str:
-    prompt = TRIVIA_PROMPT.format(category=random.choice(TRIVIA_CATEGORIES))
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    res = await HTTPClient().post(
-        url,
-        headers={
-            "x-goog-api-key": os.environ["GEMINI_API_KEY"],
-            "Content-Type": "application/json",
-        },
-        json={"contents": [{"parts": [{"text": prompt}]}]},
-        timeout=120,
-    )
-    candidate = res["candidates"][0]
-    if candidate.get("finishReason") == "MAX_TOKENS":
-        raise ValueError(f"Geminiの出力がMAX_TOKENSで途切れました({model})")
-    # 思考(thought)パートが混ざる場合に備え、本文のテキストだけを連結する。
-    parts = candidate["content"]["parts"]
-    text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-    if not text:
-        raise ValueError(f"Geminiの出力に本文がありません({model})")
-    return text
+    """Gemini APIで雑学を1つ生成する。(本文, 実際に使ったモデル名) を返す。"""
+    return await gemini.generate(TRIVIA_PROMPT.format(category=random.choice(TRIVIA_CATEGORIES)))
 
 
 async def check_trivia(trivia: str) -> dict[str, float]:

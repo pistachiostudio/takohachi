@@ -89,7 +89,7 @@ Pull Request を作成すると、Railway が自動でテスト用の環境と�
 - PR 環境の環境変数は `pr-base` 環境（`production` を複製し、`TOKEN` のみテスト用 Bot のトークンに差し替えたテンプレート環境）をベースにコピーされる。
 - `TOKEN` 以外（`GUILD_ID` やチャンネル/VC ID 等）は本番と共通のため、テスト用 Bot は本番と同じ Discord サーバー・チャンネルで動作する。
 - `pr-base` の変数を更新しても、既存の PR 環境には反映されない（コピーはPR環境の作成時のみ行われる）。反映するには PR 環境を作り直す（PR を close → reopen 等）。
-- wt_task や autodelete などの定期実行タスクは PR 環境でも動作し、本番と重複投稿する可能性がある(現時点では許容)。
+- wt_task や autodelete などの定期実行タスクは PR 環境でも動作し、本番と重複投稿する可能性がある(現時点では許容)。ただし、クイズの自動出題は本番だけで行う(PR 環境での確認には `/quizpost` を使う)。
 - PR クローズ時に、GitHub 側に残る Deployments レコードを [cleanup-pr-environment.yml](./.github/workflows/cleanup-pr-environment.yml) が自動で inactive 化・削除する。
 
 ## 🐳 Local Development with Docker
@@ -126,7 +126,7 @@ DIC_KEY=''
 SSLADD_KEY=''
 
 # External APIs
-GEMINI_API_KEY=''           # 朝の雑学の生成・検証、/dic のあいまい検索 (Gemini / Gemini Decision)
+GEMINI_API_KEY=''           # 朝の雑学・クイズの生成と検証、/dic のあいまい検索 (Gemini / Gemini Decision)
 SPOTIFY_CLIENT_ID=''
 SPOTIFY_CLIENT_SECRET=''
 VALORANT_TOKEN=''           # HenrikDev API

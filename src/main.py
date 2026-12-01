@@ -34,6 +34,7 @@ INITIAL_EXTENSIONS = [
     "cogs.message_count",
     "cogs.ping",
     "cogs.purge",
+    "cogs.quiz",
     "cogs.spotify",
     "cogs.text_channel",
     "cogs.trigger",

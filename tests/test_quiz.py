@@ -1,0 +1,195 @@
+import asyncio
+import json
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from libs import gemini, quiz
+
+
+def _draft_json(**overrides):
+    data = {
+        "question": "日本で一番高い山は？",
+        "correct_answer": "富士山",
+        "wrong_answers": ["北岳", "奥穂高岳", "槍ヶ岳"],
+        "explanation": "富士山の標高は3,776mです。",
+    }
+    return json.dumps(data | overrides, ensure_ascii=False)
+
+
+def _gemini(text=None):
+    text = _draft_json() if text is None else text
+    return {"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]}
+
+
+class FakeApi:
+    """GeminiとGemini Decisionの応答をまとめて返す。"""
+
+    def __init__(
+        self, outputs=None, other_answer=0.0, decision_error=None, score_error=None, **nouls
+    ):
+        self.outputs = list(outputs or [])
+        self.other_answer = other_answer
+        self.decision_error = decision_error
+        self.score_error = score_error
+        self.nouls = nouls
+        self.generated = []
+        self.decisions = []
+
+    async def post(self, url, json=None, **kwargs):
+        if url.endswith(":generateContent"):
+            self.generated.append((url, json))
+            return _gemini(self.outputs.pop(0) if self.outputs else None)
+        if self.decision_error:
+            raise self.decision_error
+        self.decisions.append(json)
+        if "difficulty" in json["questions"]:
+            if self.score_error:
+                raise self.score_error
+            return {"answers": {"difficulty": {"score": 4.2}}}
+        if "answer" in json["questions"]:
+            options = json["questions"]["answer"]["criteria"]
+            others = [k for k, v in options.items() if v != "富士山"]
+            probabilities = dict.fromkeys(options, 0.0)
+            probabilities[others[0]] = self.other_answer
+            return {"answers": {"answer": {"probabilities": probabilities}}}
+        answers = {q: {"noul": self.nouls.get(q, 0.01)} for q in quiz.CHECK_QUESTIONS}
+        return {"answers": answers}
+
+
+@pytest.fixture(autouse=True)
+def _keys(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+
+
+def _run(api, *args):
+    with patch("libs.http_client.HTTPClient.post", new=AsyncMock(side_effect=api.post)):
+        return asyncio.run(quiz.create_quiz(*args))
+
+
+def test_parse_keeps_track_of_the_answer_after_shuffle():
+    positions = set()
+    for _ in range(200):
+        draft = quiz.parse_quiz(_draft_json())
+        assert draft.choices[draft.correct] == "富士山"
+        positions.add(draft.correct)
+    assert positions == {0, 1, 2, 3}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "JSONではない",
+        "[]",
+        _draft_json(wrong_answers=["北岳", "槍ヶ岳"]),
+        _draft_json(wrong_answers=["北岳", "富士山 ", "槍ヶ岳"]),
+        _draft_json(wrong_answers=["北岳", 3, "槍ヶ岳"]),
+        _draft_json(wrong_answers="北岳"),
+        _draft_json(question=" "),
+        _draft_json(explanation="あ" * (quiz.MAX_EXPLANATION_CHARS + 1)),
+    ],
+)
+def test_parse_rejects_malformed_quiz(text):
+    with pytest.raises(ValueError):
+        quiz.parse_quiz(text)
+
+
+def test_creates_verified_quiz_with_current_json_format():
+    api = FakeApi()
+
+    result = _run(api)
+
+    assert result.choices[result.correct] == "富士山"
+    assert result.difficulty in quiz.DIFFICULTY_GUIDES
+    assert result.model == gemini.GEMINI_MODELS[0]
+    text_format = api.generated[0][1]["generationConfig"]["responseFormat"]["text"]
+    assert text_format == {"mimeType": "APPLICATION_JSON", "schema": quiz.QUIZ_SCHEMA}
+
+
+def test_blind_check_does_not_reveal_the_answer():
+    api = FakeApi()
+
+    _run(api)
+
+    blind, checked, _ = api.decisions
+    assert "正解:" not in blind["input"]
+    assert "3,776m" not in blind["input"]
+    assert "正解: 富士山" in checked["input"]
+
+
+def test_malformed_output_falls_back_to_next_model():
+    api = FakeApi(outputs=["壊れたJSON"])
+
+    assert _run(api).model == gemini.GEMINI_MODELS[1]
+
+
+@pytest.mark.parametrize("problem", list(quiz.CHECK_QUESTIONS))
+def test_rejects_quiz_with_problems(problem):
+    api = FakeApi(**{problem: 0.9})
+
+    assert _run(api) is None
+    assert len(api.generated) == quiz.MAX_ATTEMPTS
+
+
+def test_rejects_when_solver_is_confident_in_another_answer():
+    assert _run(FakeApi(other_answer=0.9)) is None
+
+
+def test_hard_quiz_is_kept_when_solver_is_only_unsure():
+    # 判定モデルが解けないだけで落とすと、難問が出なくなってしまう
+    assert _run(FakeApi(other_answer=0.5)) is not None
+
+
+def test_unverified_quiz_is_never_used():
+    assert _run(FakeApi(decision_error=RuntimeError("decision down"))) is None
+
+
+def test_difficulty_rating_failure_does_not_block_the_quiz():
+    assert _run(FakeApi(score_error=RuntimeError("score not supported"))) is not None
+
+
+def test_parse_accepts_json_in_code_block():
+    draft = quiz.parse_quiz(f"```json\n{_draft_json()}\n```")
+
+    assert draft.choices[draft.correct] == "富士山"
+
+
+def test_returns_none_without_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY")
+    api = FakeApi()
+
+    assert _run(api) is None
+    assert api.generated == []
+
+
+def test_prompt_avoids_todays_trivia_recent_questions_and_genres():
+    recent = [(genre, f"過去問{i}") for i, genre in enumerate(quiz.GENRES[:10])]
+    api = FakeApi()
+
+    result = _run(api, recent, "タコの心臓は{3つ}ある。")
+
+    prompt = api.generated[0][1]["contents"][0]["parts"][0]["text"]
+    assert "タコの心臓は{3つ}ある。" in prompt
+    assert "過去問0" in prompt and "過去問9" in prompt
+    assert result.genre not in quiz.GENRES[:10]
+
+
+def test_difficulty_stays_the_same_across_retries():
+    api = FakeApi(is_wrong=0.9)
+
+    _run(api)
+
+    lines = {
+        next(
+            line
+            for line in body["contents"][0]["parts"][0]["text"].splitlines()
+            if line.startswith("難易度:")
+        )
+        for _, body in api.generated
+    }
+    assert len(lines) == 1
+
+
+def test_every_difficulty_has_a_guide_and_iq_level():
+    assert list(quiz.DIFFICULTY_GUIDES) == list(range(1, 11))
+    assert set(quiz.IQ_LEVELS) == set(quiz.DIFFICULTY_GUIDES)

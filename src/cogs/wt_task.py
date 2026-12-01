@@ -55,11 +55,15 @@ class WTTasks(commands.Cog):
         if not (today.hour == 7 and today.minute <= 9):
             return
 
+        trivia_text = None
         try:
             what_today = await asyncio.to_thread(get_what_today, today.month, today.day)
             weathers = [await asyncio.to_thread(get_weather, code) for code in WEATHER_CITY_CODES]
             # Geminiで雑学を生成し、Gemini Decisionで検証して取得
-            trivia_section = format_trivia_section(await get_trivia())
+            trivia = await get_trivia()
+            trivia_section = format_trivia_section(trivia)
+            # 生成できなかった場合(フォールバック文言)は、クイズに渡す雑学はなし。
+            trivia_text = trivia.text if trivia.model else None
 
             embed = discord.Embed(
                 color=discord.Color(0x00FF00),
@@ -77,6 +81,10 @@ class WTTasks(commands.Cog):
             # ここで発生するとループ自体が停止し、二度と朝の投稿が行われなく
             # なるため、ここで捕まえて次回ループを継続させる。
             logger.exception("Failed to post morning summary")
+
+        # 朝の投稿のあとにクイズ(cogs.quiz)を出す。朝の投稿に失敗した日もクイズは出す。
+        # 別のイベントとして動かすので、クイズの失敗は朝の投稿に影響しない。
+        self.bot.dispatch("morning_post_finished", trivia_text)
 
     # デプロイ後Botが完全に起動してからタスクを回す
     @printer.before_loop

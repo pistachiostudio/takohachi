@@ -1,0 +1,297 @@
+"""毎朝の4択クイズを、Geminiで生成しGemini Decision(判定モデル)で検証して返すモジュール。"""
+
+import json
+import logging
+import random
+from typing import NamedTuple
+
+from libs import gemini, gemini_decision
+
+logger = logging.getLogger(__name__)
+
+# 検証に通らなかった場合に問題を作り直す最大回数(初回を含む)
+MAX_ATTEMPTS = 3
+# noulの確率(yesである確率)がこの値以上なら「問題あり」として却下する。
+REJECT_THRESHOLD = 0.5
+# 正解を伏せて判定モデルに解かせ、別の選択肢をこの確率以上で選んだら却下する。
+# 「正解を当てられたか」で判定すると、難しい問題ばかり落ちてしまうため、
+# 自信を持って別の答えを選んだ場合だけを、出題ミスの疑いとして扱う。
+DISAGREE_THRESHOLD = 0.7
+
+# Discordの埋め込み(説明文は4,096文字まで)に余裕を持って収まる長さ
+MAX_QUESTION_CHARS = 500
+MAX_CHOICE_CHARS = 150
+MAX_EXPLANATION_CHARS = 1000
+
+GENRES = [
+    "日本史", "世界史", "地理", "物理", "化学", "生物", "宇宙", "数学", "論理パズル",
+    "日本語・漢字", "英語", "ことわざ・慣用句", "文学", "哲学", "美術", "音楽", "映画",
+    "アニメ・漫画", "ゲーム", "スポーツ", "料理・食文化", "動物", "植物", "人体・医学",
+    "心理学", "経済", "法律・政治", "IT・プログラミング", "発明・テクノロジー", "建築",
+    "乗り物", "神話・宗教", "世界の文化", "一般常識",
+]  # fmt: skip
+
+# 難易度(1〜10)ごとの目安。プロンプトと判定モデルの両方で使う。
+DIFFICULTY_GUIDES = {
+    1: "小学生でもほぼ全員が正解できる",
+    2: "中学生ならほとんどが正解できる",
+    3: "大人ならほとんどが正解できる一般常識",
+    4: "大人の7割ほどが正解できる",
+    5: "大人の半分ほどが正解できる",
+    6: "大人の3〜4割が正解できる。少し詳しい知識や考える力が必要",
+    7: "その分野が好きな人なら正解できる",
+    8: "その分野にかなり詳しい人でないと難しい",
+    9: "その分野の専門家や上級のクイズ愛好家向け",
+    10: "専門家でも迷う超難問",
+}
+# 難易度を「IQ〇〇レベル」と表示するための、お遊びの対応表(実際のIQとは関係ない)。
+IQ_LEVELS = {1: 80, 2: 85, 3: 90, 4: 95, 5: 100, 6: 110, 7: 120, 8: 130, 9: 140, 10: 150}
+
+QUIZ_PROMPT = (
+    "あなたは、正確さを重んじるクイズ作家です。日本語の4択クイズを1問作ってください。\n"
+    "ジャンル: {genre}\n"
+    "難易度: 10段階中の{difficulty}({guide})\n"
+    "条件:\n"
+    "- 難易度は必ず守ること。簡単すぎても難しすぎてもいけない。\n"
+    "- 確実に裏付けのある事実だけを使い、正解が1つに決まる問題にすること。"
+    "諸説ある話や、時期によって答えが変わる話は避けること。\n"
+    "- 計算や推理が必要な問題は、答えを自分で検算してから出すこと。\n"
+    "- 間違いの選択肢は、もっともらしいが明らかに誤りといえるものにすること。"
+    "「すべて正しい」「該当なし」のような選択肢は使わないこと。\n"
+    "- 正解だけが極端に長い・詳しいなど、見た目で正解が分からないようにすること。\n"
+    "- 問題文は200文字以内、選択肢はそれぞれ40文字以内、解説は300文字以内にすること。\n"
+    "- 選択肢はあとで並べ替えるので、選択肢の文に番号や記号を付けず、"
+    "問題文や解説でも選択肢の番号に触れないこと。\n"
+    "- 解説には、なぜそれが正解なのかを分かりやすく書くこと。\n"
+    "- 指定された形のJSONだけを出力すること。\n"
+    "{avoid}"
+)
+
+QUIZ_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "question": {"type": "string", "description": "問題文"},
+        "correct_answer": {"type": "string", "description": "正解の選択肢"},
+        "wrong_answers": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "間違いの選択肢(3つ)",
+        },
+        "explanation": {"type": "string", "description": "正解の解説"},
+    },
+    "required": ["question", "correct_answer", "wrong_answers", "explanation"],
+    "additionalProperties": False,
+}
+
+# yes(=1に近い)が「問題あり」を意味するnoul質問。正解と解説も見せて確認する。
+CHECK_QUESTIONS = {
+    "is_wrong": {
+        "type": "noul",
+        "instructions": (
+            "このクイズで「正解」とされている答えや、問題文の前提は、事実として誤っていますか？"
+        ),
+        "criteria": {
+            "true_description": "正解または問題文の前提が誤っている",
+            "false_description": "正解も問題文の前提も正しい",
+        },
+    },
+    "is_ambiguous": {
+        "type": "noul",
+        "instructions": (
+            "「正解」以外の選択肢も正解といえる、または問題文があいまいで正解を1つに決められませんか？"
+        ),
+        "criteria": {
+            "true_description": "正解といえる選択肢が複数ある、または正解を1つに決められない",
+            "false_description": "正解は1つだけに決まる",
+        },
+    },
+    "has_bad_explanation": {
+        "type": "noul",
+        "instructions": (
+            "解説に事実の誤りがある、解説が「正解」と食い違っている、"
+            "または解説が選択肢の番号に触れていますか？"
+        ),
+        "criteria": {
+            "true_description": "解説に誤りや食い違いがある、または選択肢の番号に触れている",
+            "false_description": "解説は正しく、正解と合っていて、選択肢の番号にも触れていない",
+        },
+    },
+}
+
+
+class Quiz(NamedTuple):
+    genre: str
+    difficulty: int
+    question: str
+    choices: list[str]
+    correct: int  # choices の何番目が正解か(0〜3)
+    explanation: str
+    model: str
+
+
+class _Draft(NamedTuple):
+    question: str
+    choices: list[str]
+    correct: int
+    explanation: str
+
+
+def _text(value: object, name: str, max_chars: int) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} が空、または文字列ではありません")
+    value = value.strip()
+    if len(value) > max_chars:
+        raise ValueError(f"{name} が長すぎます({len(value)}文字)")
+    return value
+
+
+def parse_quiz(text: str) -> _Draft:
+    """Geminiが出力したJSONを確認し、選択肢をシャッフルして返す。おかしければ例外を出す。
+
+    文字数や選択肢の重複はスキーマでは保証されないため、ここで必ず確認する。
+    """
+    # JSONを指定していても、コードブロック(```json … ```)で囲まれて返ってきた場合に備える。
+    data = json.loads(text.strip().removeprefix("```json").strip("`\n "))
+    if not isinstance(data, dict) or not isinstance(data.get("wrong_answers"), list):
+        raise ValueError("クイズのJSONの形が正しくありません")
+
+    answer = _text(data.get("correct_answer"), "correct_answer", MAX_CHOICE_CHARS)
+    choices = [answer] + [
+        _text(wrong, "wrong_answers", MAX_CHOICE_CHARS) for wrong in data["wrong_answers"]
+    ]
+    if len(choices) != 4 or len({c.casefold() for c in choices}) != 4:
+        raise ValueError("選択肢が4つそろっていないか、重複しています")
+
+    # AIは正解を決まった位置に置きがちなので、並び順はコードで決める。
+    random.shuffle(choices)
+    return _Draft(
+        question=_text(data.get("question"), "question", MAX_QUESTION_CHARS),
+        choices=choices,
+        correct=choices.index(answer),
+        explanation=_text(data.get("explanation"), "explanation", MAX_EXPLANATION_CHARS),
+    )
+
+
+def build_prompt(
+    genre: str, difficulty: int, recent_questions: list[str], trivia: str | None
+) -> str:
+    avoid = ""
+    if trivia:
+        avoid += (
+            f"- 次の文章は今日すでに紹介した雑学なので、同じ話題は出題しないこと:\n{trivia}\n"
+        )
+    if recent_questions:
+        listed = "\n".join(f"  - {q}" for q in recent_questions)
+        avoid += f"- 次の過去の問題と同じ、または似た問題は出さないこと:\n{listed}\n"
+    return QUIZ_PROMPT.format(
+        genre=genre, difficulty=difficulty, guide=DIFFICULTY_GUIDES[difficulty], avoid=avoid
+    )
+
+
+async def find_problems(draft: _Draft) -> list[str]:
+    """Gemini Decisionでクイズを検証し、見つかった問題点のIDを返す(なければ空リスト)。"""
+    answer = draft.choices[draft.correct]
+    options = {str(i): choice for i, choice in enumerate(draft.choices, 1)}
+    listed = "\n".join(f"{number}. {choice}" for number, choice in options.items())
+    question = f"問題: {draft.question}\n選択肢:\n{listed}"
+
+    # 先に正解を伏せて解かせる。正解を見せる確認とは、別のリクエストに分ける必要がある。
+    solved = await gemini_decision.decide(
+        question,
+        {
+            "answer": {
+                "type": "choice",
+                "instructions": "このクイズの正解はどれですか？",
+                "criteria": options,
+            }
+        },
+    )
+    checked = await gemini_decision.decide(
+        f"{question}\n正解: {answer}\n解説: {draft.explanation}",
+        CHECK_QUESTIONS,
+    )
+
+    solved_probabilities: dict[str, float] = solved["answer"]["probabilities"]
+    correct_key = str(draft.correct + 1)
+    disagreement = max(p for key, p in solved_probabilities.items() if key != correct_key)
+    probabilities = {q: checked[q]["noul"] for q in CHECK_QUESTIONS}
+    # 閾値と難易度を実データで調整するため、通った場合も含めて毎回残す。
+    logger.info(
+        "Quiz check: %s disagreement=%.3f head=%r",
+        " ".join(f"{q}={p:.3f}" for q, p in probabilities.items()),
+        disagreement,
+        draft.question[:30],
+    )
+
+    problems = [q for q, p in probabilities.items() if p >= REJECT_THRESHOLD]
+    if disagreement >= DISAGREE_THRESHOLD:
+        problems.append("disagreement")
+    return problems
+
+
+async def log_rated_difficulty(draft: _Draft, difficulty: int) -> None:
+    """指定した難易度と、判定モデルが見積もった難易度をログに残す(難易度の調整用)。
+
+    記録のためだけの処理なので、失敗しても出題は続ける。
+    """
+    try:
+        answers = await gemini_decision.decide(
+            f"問題: {draft.question}\n選択肢:\n" + "\n".join(draft.choices),
+            {
+                "difficulty": {
+                    "type": "score",
+                    "instructions": (
+                        "正解を知らない人にとって、このクイズはどのくらい難しいですか？"
+                    ),
+                    "criteria": list(DIFFICULTY_GUIDES.values()),
+                }
+            },
+        )
+        # scoreは0始まりなので、難易度(1〜10)に合わせて1を足す。
+        rated = answers["difficulty"]["score"] + 1
+        logger.info("Quiz difficulty: target=%d rated=%.1f", difficulty, rated)
+    except Exception:
+        logger.exception("Failed to rate quiz difficulty")
+
+
+async def create_quiz(
+    recent: list[tuple[str, str]] | None = None, trivia: str | None = None
+) -> Quiz | None:
+    """検証に通ったクイズを返す。用意できなければNoneを返す。
+
+    雑学と違って成績に影響するため、検証できなかった問題は出さない。
+    recent は最近の (ジャンル, 問題文) を新しい順に並べたもの。似た出題を避けるために使う。
+    """
+    if not gemini_decision.is_configured():
+        logger.error("GEMINI_API_KEY is not set")
+        return None
+
+    recent = recent or []
+    recent_genres = {genre for genre, _ in recent[:10]}
+    recent_questions = [question for _, question in recent]
+    # 難易度はAIに任せると中くらいに偏るため、コード側で均等に選ぶ。
+    # 作り直しのたびに選び直すと、検証に通りやすい簡単な問題に偏るため、1回だけ選ぶ。
+    difficulty = random.choice(list(DIFFICULTY_GUIDES))
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        genre = random.choice([g for g in GENRES if g not in recent_genres])
+        try:
+            draft, model = await gemini.generate(
+                build_prompt(genre, difficulty, recent_questions, trivia),
+                parse_quiz,
+                json_schema=QUIZ_SCHEMA,
+                timeout=60,
+            )
+            problems = await find_problems(draft)
+        except Exception:
+            logger.exception("Failed to generate or verify quiz (attempt %d)", attempt)
+            continue
+
+        if not problems:
+            await log_rated_difficulty(draft, difficulty)
+            return Quiz(genre, difficulty, *draft, model)
+        logger.warning("Quiz rejected (attempt %d): %s", attempt, ", ".join(problems))
+
+    return None
