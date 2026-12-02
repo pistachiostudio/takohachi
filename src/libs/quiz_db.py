@@ -251,6 +251,26 @@ def get_stats(conn: sqlite3.Connection, user_id: int) -> tuple[int, int]:
     ).fetchone()
 
 
+def quiz_number(conn: sqlite3.Connection, quiz_date: str, first_date: str) -> int:
+    """quiz_date のクイズが、first_date から数えて何問目かを返す(1から始まる通し番号)。
+
+    出題日の形(2026-12-01)のIDの問題だけを数える。作り置きやみんなの投稿、/quizpost の問題、
+    投稿前に差し替えた問題は、IDの形が違うので数えない。
+    """
+    return conn.execute(
+        "select count(*) from quizzes where quiz_date between ? and ? "
+        "and quiz_date glob '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'",
+        (first_date, quiz_date),
+    ).fetchone()[0]
+
+
+def get_accuracy(conn: sqlite3.Connection, quiz_date: str) -> float | None:
+    """その日の問題の正答率(0〜1)を返す。誰も答えていなければNone。"""
+    return conn.execute(
+        "select avg(is_correct) from quiz_answers where quiz_date = ?", (quiz_date,)
+    ).fetchone()[0]
+
+
 def void_quiz(conn: sqlite3.Connection, quiz_date: str) -> bool:
     """問題を集計対象外にする。その日の問題がなければFalse。"""
     with conn:

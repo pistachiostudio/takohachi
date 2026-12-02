@@ -24,12 +24,17 @@ async def is_posted_today(
     channel_id: int,
     today: datetime,
     is_target: Callable[[discord.Embed], bool],
+    *,
+    since: time = time(0),
 ) -> bool:
-    """再起動の前に、is_target に当てはまる今日の投稿をしていないかを、履歴で確認する。"""
+    """再起動の前に、is_target に当てはまる今日の投稿をしていないかを、履歴で確認する。
+
+    今日の since(日本時間)以降の投稿だけを調べる。
+    """
     try:
         channel = bot.get_channel(channel_id)
-        midnight = today.replace(hour=0, minute=0, second=0, microsecond=0)
-        async for message in channel.history(limit=200, after=midnight, oldest_first=False):
+        after = datetime.combine(today.date(), since, tzinfo=JST)
+        async for message in channel.history(limit=200, after=after, oldest_first=False):
             if message.author.id == bot.user.id and any(map(is_target, message.embeds)):
                 return True
     except Exception:

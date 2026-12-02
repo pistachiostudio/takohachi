@@ -9,15 +9,24 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.autodelete import CHANNEL_TTLS
 from cogs.wt_task import CHANNEL_ID
 from libs import quiz_db
 from libs.fallback_quizzes import get_fallback_quizzes
 from libs.gemini import PREFERRED_MODELS
+from libs.morning import is_posted_today
 from libs.quiz import Quiz as QuizData
 from libs.quiz import create_quiz
-from libs.utils import now_jst
+from libs.utils import JST, now_jst
 from settings import GUILD_ID
-from views.quiz import QuizButton, build_quiz_embed, build_quiz_view, custom_id_prefix
+from views.quiz import (
+    REVEAL_TITLE,
+    QuizButton,
+    build_quiz_embed,
+    build_quiz_view,
+    build_reveal_embeds,
+    custom_id_prefix,
+)
 from views.quiz_submit import QuizSubmission
 
 logger = logging.getLogger(__name__)
@@ -38,6 +47,12 @@ FIRST_QUIZ_DATE = date(2026, 12, 2)
 CATCH_UP_TIME = time(7, 20)
 # 朝の処理が終わらない場合も、この時刻を過ぎたら待たずに投稿する。
 CATCH_UP_FORCE_TIME = time(8, 0)
+
+# その日のクイズの答え合わせを投稿する時刻。最初の時刻に投稿できなければ、残りの時刻に再試行する。
+REVEAL_TIMES = [time(hour, minute, tzinfo=JST) for hour in range(20, 24) for minute in (0, 10)]
+# クイズの投稿が消えて回答できなくなるまでの時間。答え合わせは、これより後に投稿する。
+# autodelete は10分ごとに動くので、その分の余裕を見る。
+QUIZ_LIFETIME = timedelta(seconds=CHANNEL_TTLS[CHANNEL_ID], minutes=20)
 
 # 失敗したときに、次に試すまでの秒数(この数だけ再試行する)
 CLAIM_RETRY_DELAYS = [1, 2]
@@ -114,6 +129,21 @@ def _get_stats(user_id: int) -> tuple[int, int]:
         return quiz_db.get_stats(conn, user_id)
 
 
+def _quiz_number(quiz_date: str) -> int:
+    with quiz_db.connect() as conn:
+        return quiz_db.quiz_number(conn, quiz_date, FIRST_QUIZ_DATE.isoformat())
+
+
+def _load_reveal(quiz_date: str) -> tuple[quiz_db.StoredQuiz | None, float | None, int]:
+    """その日の問題と、正答率(誰も答えていなければNone)、クイズの番号を返す。"""
+    with quiz_db.connect() as conn:
+        return (
+            quiz_db.get_quiz(conn, quiz_date),
+            quiz_db.get_accuracy(conn, quiz_date),
+            quiz_db.quiz_number(conn, quiz_date, FIRST_QUIZ_DATE.isoformat()),
+        )
+
+
 def _void(quiz_date: str) -> bool:
     with quiz_db.connect() as conn:
         return quiz_db.void_quiz(conn, quiz_date)
@@ -130,6 +160,8 @@ class Quiz(commands.Cog):
         self._sent: dict[str, int] = {}
         # 朝の処理(cogs.wt_task)の実行中か。catch_up が朝の投稿を追い越さないようにする。
         self.morning_in_progress = False
+        # 答え合わせを投稿した(または、しないと決めた)出題日
+        self._revealed: set[str] = set()
 
     async def cog_load(self):
         # 再起動前に投稿したクイズのボタンも使えるようにする。
@@ -143,10 +175,12 @@ class Quiz(commands.Cog):
         if is_production():
             self.fill_stock.start()
             self.catch_up.start()
+            self.reveal.start()
 
     async def cog_unload(self):
         self.fill_stock.cancel()
         self.catch_up.cancel()
+        self.reveal.cancel()
         self.bot.remove_dynamic_items(QuizButton)
 
     async def _find_posted(
@@ -261,10 +295,16 @@ class Quiz(commands.Cog):
         async with self._post_lock:
             if quiz_date in self._sent:
                 return
+            try:
+                number = await asyncio.to_thread(_quiz_number, quiz_date)
+            except Exception:
+                # 番号が分からなくても、クイズは出す。
+                logger.exception("Failed to count the quizzes")
+                number = None
             for delay in [*SEND_RETRY_DELAYS, None]:
                 try:
                     message = await channel.send(
-                        embed=build_quiz_embed(quiz), view=build_quiz_view(quiz_date)
+                        embed=build_quiz_embed(quiz, number), view=build_quiz_view(quiz_date)
                     )
                 except Exception:
                     logger.exception("Failed to post daily quiz")
@@ -345,8 +385,51 @@ class Quiz(commands.Cog):
             # ここで捕まえないとループが止まり、以降の再挑戦がされなくなる。
             logger.exception("Failed to fill the quiz stock")
 
+    @tasks.loop(time=REVEAL_TIMES)
+    async def reveal(self):
+        """その日のクイズの問題・正解・解説・正答率を投稿する(答え合わせ)。
+
+        クイズの投稿が消えて回答できなくなってから出す。クイズが遅れて投稿された日は、
+        消えるまで待つ。その日のうちに消えなければ出さない。
+        """
+        now = now_jst()
+        quiz_date = now.date().isoformat()
+        if quiz_date in self._revealed:
+            return
+        try:
+            stored, accuracy, number = await asyncio.to_thread(_load_reveal, quiz_date)
+            if stored is None or stored.voided:
+                # 出題しなかった日と、集計対象外にした問題は出さない。
+                self._revealed.add(quiz_date)
+                return
+            # 投稿の記録がなければ、未投稿か、投稿した時刻が分からないので出さない。
+            # (記録は catch_up が直す。クイズの投稿は消えているので、履歴からは探せない)
+            message_id = stored.message_id or self._sent.get(quiz_date)
+            if message_id is None:
+                return
+            if now < discord.utils.snowflake_time(int(message_id)) + QUIZ_LIFETIME:
+                return
+            channel = self.bot.get_channel(CHANNEL_ID) or await self.bot.fetch_channel(CHANNEL_ID)
+            # 再起動の前に投稿していないかを確認する。
+            if await is_posted_today(
+                self.bot,
+                CHANNEL_ID,
+                now,
+                lambda embed: (embed.title or "").startswith(REVEAL_TITLE),
+                since=REVEAL_TIMES[0],
+            ):
+                self._revealed.add(quiz_date)
+                return
+            await channel.send(embeds=build_reveal_embeds(stored.quiz, accuracy, number))
+            self._revealed.add(quiz_date)
+            logger.info("Quiz answer (%s) was posted", quiz_date)
+        except Exception:
+            # ここで捕まえないとループが止まる。次の時刻に再試行する。
+            logger.exception("Failed to post the quiz answer")
+
     @catch_up.before_loop
     @fill_stock.before_loop
+    @reveal.before_loop
     async def before_loops(self):
         await self.bot.wait_until_ready()
 

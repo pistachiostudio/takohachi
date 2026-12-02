@@ -1,13 +1,21 @@
 import asyncio
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
 
 from cogs.quiz import Quiz as QuizCog
-from cogs.quiz import STOCK_LOW, STOCK_TARGET, QuizTest, _add_user_quiz, is_production
+from cogs.quiz import (
+    QUIZ_LIFETIME,
+    REVEAL_TIMES,
+    STOCK_LOW,
+    STOCK_TARGET,
+    QuizTest,
+    _add_user_quiz,
+    is_production,
+)
 from libs import quiz_db, trivia
 from libs.fallback_quizzes import _ENTRIES, get_fallback_quizzes
 from libs.gemini import PREFERRED_MODELS
@@ -23,10 +31,12 @@ from libs.quiz import (
 )
 from libs.utils import JST, now_jst
 from views.quiz import (
+    REVEAL_TITLE,
     QuizButton,
     build_quiz_embed,
     build_quiz_view,
     build_result_embed,
+    build_reveal_embeds,
     escape_markdown,
 )
 
@@ -170,6 +180,12 @@ def test_longest_quiz_fits_in_discord_limits():
 
     assert len(build_quiz_embed(quiz).description) <= 4096
     assert len(build_result_embed(stored, 0).description) <= 4096
+    assert _fits(build_reveal_embeds(quiz, 1))
+
+
+def _fits(embeds):
+    """Discordの上限(説明は4096文字、1回の投稿の合計は6000文字)に収まるか。"""
+    return all(len(e.description) <= 4096 for e in embeds) and sum(map(len, embeds)) <= 6000
 
 
 def test_embeds_with_many_symbols_fit_in_discord_limits():
@@ -182,6 +198,7 @@ def test_embeds_with_many_symbols_fit_in_discord_limits():
 
     assert len(build_quiz_embed(quiz).description) <= 4096
     assert len(build_result_embed(stored, 0).description) <= 4096
+    assert _fits(build_reveal_embeds(quiz, 1))
     # 1文字ごとに改行しても収まる
     lines = quiz._replace(question="*\n" * (MAX_QUESTION_CHARS // 2))
     assert len(build_quiz_embed(lines).description) <= 4096
@@ -669,6 +686,32 @@ def _post_daily(cog, channel, times=1):
     asyncio.run(scenario())
 
 
+def test_daily_quiz_title_has_its_number():
+    _save("2000-01-01")
+    _save("2000-01-01-123")  # /quizpost の問題
+    _save("stock-1")
+    _save(_today())
+    channel = FakeChannel()
+
+    first = {"FIRST_QUIZ_DATE": datetime(2000, 1, 1).date()}
+    with patch.dict(QuizCog.post_daily_quiz.__globals__, first):
+        _post_daily(_cog(), channel)
+
+    assert channel.send.await_args.kwargs["embed"].title == "🧠 今日のクイズ No.2"
+
+
+def test_daily_quiz_is_posted_without_a_number_if_counting_fails():
+    _save(_today())
+    channel = FakeChannel()
+    with patch.dict(
+        QuizCog.post_daily_quiz.__globals__,
+        _quiz_number=MagicMock(side_effect=sqlite3.OperationalError("locked")),
+    ):
+        _post_daily(_cog(), channel)
+
+    assert channel.send.await_args.kwargs["embed"].title == "🧠 今日のクイズ"
+
+
 def test_failed_send_is_retried(sleep):
     _save(_today())
     error = RuntimeError("discord down")
@@ -988,9 +1031,191 @@ def test_cog_registers_commands_and_loop(monkeypatch, environment, expected):
         commands = bot.tree.get_commands(guild=discord.Object(id=1))
         assert {c.name for c in commands} == expected
         cog = bot.get_cog("Quiz")
-        for loop in (cog.fill_stock, cog.catch_up):
+        for loop in (cog.fill_stock, cog.catch_up, cog.reveal):
             assert loop.is_running() is (environment == "production")
         await bot.unload_extension("cogs.quiz")
         await bot.close()
 
     asyncio.run(scenario())
+
+
+# --- 答え合わせ ---
+
+
+def test_accuracy_of_the_day():
+    _save()
+    with quiz_db.connect() as conn:
+        assert quiz_db.get_accuracy(conn, DAY) is None
+    for user_id, choice in [(1, 1), (2, 1), (3, 0)]:
+        _press(choice, user_id=user_id)
+
+    with quiz_db.connect() as conn:
+        assert quiz_db.get_accuracy(conn, DAY) == pytest.approx(2 / 3)
+
+
+def _text(embeds):
+    return "\n".join(embed.description for embed in embeds)
+
+
+def test_reveal_shows_answer_explanation_and_only_the_rate():
+    question, answer = build_reveal_embeds(QUIZ, 2 / 3)
+
+    assert question.title == REVEAL_TITLE
+    assert "### 一番高い山は？" in question.description
+    assert "**2.** 富士山" in question.description
+    assert answer.description.startswith("**正解:** 2. 富士山")
+    assert "解説文" in answer.description
+    assert answer.description.endswith("### 📊 正答率\n**67%**")
+
+
+def test_reveal_without_answers():
+    assert "回答した人はいませんでした" in _text(build_reveal_embeds(QUIZ, None))
+
+
+def test_reveal_of_user_quiz_has_no_difficulty():
+    quiz = make_user_quiz("問題", "正解", ["a", "b", "c"], "解説")
+
+    assert "難易度" not in _text(build_reveal_embeds(quiz, 1))
+
+
+REVEAL_AT = datetime(2026, 12, 2, 20, 0, tzinfo=JST)
+REVEAL_DAY = REVEAL_AT.date().isoformat()
+
+
+def _reveal_message(author_id=1):
+    message = MagicMock(embeds=[discord.Embed(title=REVEAL_TITLE)])
+    message.author.id = author_id
+    return message
+
+
+def _run_reveal(times=(REVEAL_AT,), posted_at=REVEAL_AT.replace(hour=7), history=(), **options):
+    """答え合わせの処理を times の時刻に実行し、チャンネルを返す。"""
+    if posted_at is not None:
+        with quiz_db.connect() as conn:
+            quiz_db.mark_posted(conn, REVEAL_DAY, discord.utils.time_snowflake(posted_at))
+    channel = FakeChannel(history=history, **options)
+    cog = _cog()
+    cog.bot.get_channel.return_value = channel
+    # cogs.quiz は、ほかのテストで読み込み直されることがあるので、関数が使う名前を差し替える。
+    with patch.dict(QuizCog.reveal.coro.__globals__, now_jst=MagicMock(side_effect=times)):
+        for _ in times:
+            asyncio.run(QuizCog.reveal.coro(cog))
+    return channel
+
+
+def _revealed(channel):
+    return [call.kwargs["embeds"] for call in channel.send.await_args_list]
+
+
+def test_reveal_starts_at_eight_pm_after_the_quiz_is_deleted():
+    assert REVEAL_TIMES[0] == datetime(2026, 1, 1, 20, tzinfo=JST).timetz()
+    assert REVEAL_TIMES[0].replace(tzinfo=None) > (datetime(2026, 1, 1, 7) + QUIZ_LIFETIME).time()
+
+
+def test_answer_is_revealed_once_with_the_rate():
+    _save(REVEAL_DAY)
+    _press(1, quiz_date=REVEAL_DAY)
+
+    channel = _run_reveal([REVEAL_AT, REVEAL_AT + timedelta(minutes=10)])
+
+    [embeds] = _revealed(channel)
+    assert "**正解:** 2. 富士山" in _text(embeds)
+    assert "**100%**" in _text(embeds)
+
+
+def test_answer_waits_until_a_late_quiz_is_deleted():
+    _save(REVEAL_DAY)
+    posted_at = REVEAL_AT.replace(hour=9, minute=30)
+
+    channel = _run_reveal([REVEAL_AT, REVEAL_AT.replace(hour=21)], posted_at=posted_at)
+    assert channel.send.await_count == 0
+
+    channel = _run_reveal([REVEAL_AT.replace(hour=22)], posted_at=posted_at)
+    assert channel.send.await_count == 1
+
+
+def test_voided_quiz_is_not_revealed():
+    _save(REVEAL_DAY)
+    with quiz_db.connect() as conn:
+        quiz_db.void_quiz(conn, REVEAL_DAY)
+
+    assert _run_reveal().send.await_count == 0
+
+
+def test_unposted_quiz_is_not_revealed():
+    _save(REVEAL_DAY)
+
+    assert _run_reveal(posted_at=None).send.await_count == 0
+
+
+def test_no_quiz_no_reveal():
+    assert _run_reveal(posted_at=None).send.await_count == 0
+
+
+def test_answer_is_not_revealed_again_after_a_restart():
+    _save(REVEAL_DAY)
+
+    channel = _run_reveal(history=[_reveal_message(author_id=2), _reveal_message()])
+
+    assert channel.send.await_count == 0
+
+
+def test_answer_by_another_bot_does_not_count():
+    _save(REVEAL_DAY)
+
+    assert _run_reveal(history=[_reveal_message(author_id=2)]).send.await_count == 1
+
+
+def test_failed_reveal_is_retried_later():
+    _save(REVEAL_DAY)
+    error = RuntimeError("discord down")
+    channel = _run_reveal(
+        [REVEAL_AT, REVEAL_AT + timedelta(minutes=10), REVEAL_AT + timedelta(hours=1)],
+        send_error=[error, MagicMock(id=555)],
+    )
+
+    assert channel.send.await_count == 2
+
+
+def _number(day):
+    with quiz_db.connect() as conn:
+        return quiz_db.quiz_number(conn, day, "2026-12-02")
+
+
+def test_quiz_numbers_count_only_daily_quizzes_from_the_first_day():
+    for day in ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]:
+        _save(day)
+    # 投稿前に差し替えた問題、/quizpost の問題、出題待ちの問題は数えない
+    for other in ["2026-12-03-void-9", "2026-12-03-555", "stock-1", "user-1"]:
+        _save(other)
+
+    assert [_number(d) for d in ["2026-12-02", "2026-12-03", "2026-12-04"]] == [1, 2, 3]
+
+
+def test_numbered_titles():
+    assert build_quiz_embed(QUIZ, 12).title == "🧠 今日のクイズ No.12"
+    assert build_reveal_embeds(QUIZ, 1, 12)[0].title == f"{REVEAL_TITLE} No.12"
+
+
+def test_reveal_has_the_same_number_as_the_quiz():
+    _save("2026-12-02")
+    _save("2026-12-03")
+    day = datetime(2026, 12, 3, 20, tzinfo=JST)
+    with quiz_db.connect() as conn:
+        quiz_db.mark_posted(conn, "2026-12-03", discord.utils.time_snowflake(day.replace(hour=7)))
+    channel = FakeChannel()
+    cog = _cog()
+    cog.bot.get_channel.return_value = channel
+    with patch.dict(QuizCog.reveal.coro.__globals__, now_jst=MagicMock(return_value=day)):
+        asyncio.run(QuizCog.reveal.coro(cog))
+
+    [embeds] = _revealed(channel)
+    assert embeds[0].title == f"{REVEAL_TITLE} No.2"
+
+
+def test_numbered_answer_is_not_revealed_again_after_a_restart():
+    _save(REVEAL_DAY)
+    message = MagicMock(embeds=[discord.Embed(title=f"{REVEAL_TITLE} No.1")])
+    message.author.id = 1
+
+    assert _run_reveal(history=[message]).send.await_count == 0

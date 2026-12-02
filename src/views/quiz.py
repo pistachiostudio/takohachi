@@ -32,11 +32,22 @@ def escape_markdown(text: str) -> str:
     return _MARKDOWN.sub(replace, text)
 
 
+QUIZ_TITLE = "🧠 今日のクイズ"
+# 答え合わせの投稿の見出し。再起動後に、投稿済みかを履歴で確認するのにも使う。
+REVEAL_TITLE = "📝 今日のクイズの答え合わせ"
+
+
+def _numbered(title: str, number: int | None) -> str:
+    """見出しにクイズの番号(1日目から数えた通し番号)を付ける。番号が分からなければ付けない。"""
+    return title if number is None else f"{title} No.{number}"
+
+
 def custom_id_prefix(quiz_date: str) -> str:
     return f"quiz:{quiz_date}:"
 
 
-def build_quiz_embed(quiz: Quiz) -> discord.Embed:
+def _quiz_text(quiz: Quiz) -> str:
+    """ジャンル・難易度・問題文・選択肢。クイズと答え合わせの投稿で使う。"""
     # 見出しは1行ごとなので、改行した問題文ではすべての行に付ける。
     question = "\n".join(
         f"### {line}" for line in escape_markdown(quiz.question).splitlines() if line.strip()
@@ -45,20 +56,50 @@ def build_quiz_embed(quiz: Quiz) -> discord.Embed:
         f"**{i}.** {escape_markdown(choice)}" for i, choice in enumerate(quiz.choices, 1)
     )
     header = f"**ジャンル:** {quiz.genre}\n"
-    footer = "回答は1人1回だけ。結果は自分にだけ表示されます。"
     # ユーザーが投稿した問題には、難易度がない。
     if quiz.difficulty != USER_QUIZ_DIFFICULTY:
         iq = IQ_LEVELS[quiz.difficulty]
         header += f"**難易度:** {quiz.difficulty}/10(IQ{iq}レベル)\n"
+    return f"{header}\n{question}\n{choices}"
+
+
+def build_quiz_embed(quiz: Quiz, number: int | None = None) -> discord.Embed:
+    footer = "回答は1人1回だけ。結果は自分にだけ表示されます。"
+    if quiz.difficulty != USER_QUIZ_DIFFICULTY:
         footer += f"\n※IQはお遊びの目安です。(Powered by {quiz.model})"
     footer += "\n💡 /quizadd でオリジナルの問題を追加できるよ！"
     embed = discord.Embed(
         color=discord.Color.blue(),
-        title="🧠 今日のクイズ",
-        description=f"{header}\n{question}\n{choices}",
+        title=_numbered(QUIZ_TITLE, number),
+        description=_quiz_text(quiz),
     )
     embed.set_footer(text=footer)
     return embed
+
+
+def build_reveal_embeds(
+    quiz: Quiz, accuracy: float | None, number: int | None = None
+) -> list[discord.Embed]:
+    """その日のクイズの答え合わせ。accuracy は正答率(0〜1)で、誰も答えていなければNone。
+
+    問題と答えを1つにまとめると、長い問題では文字数の上限(4096文字)を超えるので、分けて送る。
+    """
+    question = discord.Embed(
+        color=discord.Color.blue(),
+        title=_numbered(REVEAL_TITLE, number),
+        description=_quiz_text(quiz),
+    )
+    rate = "回答した人はいませんでした。" if accuracy is None else f"**{accuracy:.0%}**"
+    answer = discord.Embed(
+        color=discord.Color.green(),
+        description=(
+            f"**正解:** {quiz.correct + 1}. {escape_markdown(quiz.choices[quiz.correct])}\n"
+            f"### 📖 解説\n{escape_markdown(quiz.explanation)}\n"
+            f"### 📊 正答率\n{rate}"
+        ),
+    )
+    answer.set_footer(text="💡 /quizstats で自分の正答率を確認できるよ！")
+    return [question, answer]
 
 
 def build_result_embed(stored: quiz_db.StoredQuiz, choice: int) -> discord.Embed:
