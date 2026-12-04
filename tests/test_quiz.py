@@ -32,12 +32,20 @@ class FakeApi:
     """GeminiとGemini Decisionの応答をまとめて返す。"""
 
     def __init__(
-        self, outputs=None, other_answer=0.0, decision_error=None, score_error=None, **nouls
+        self,
+        outputs=None,
+        other_answer=0.0,
+        decision_error=None,
+        score_error=None,
+        scores=(),
+        **nouls,
     ):
         self.outputs = list(outputs or [])
         self.other_answer = other_answer
         self.decision_error = decision_error
         self.score_error = score_error
+        # 難易度の見積もり(0始まり)。足りなければ4.2(難易度5.2)を返す。
+        self.scores = list(scores)
         self.nouls = nouls
         self.generated = []
         self.decisions = []
@@ -52,7 +60,8 @@ class FakeApi:
         if "difficulty" in json["questions"]:
             if self.score_error:
                 raise self.score_error
-            return {"answers": {"difficulty": {"score": 4.2}}}
+            score = self.scores.pop(0) if self.scores else 4.2
+            return {"answers": {"difficulty": {"score": score}}}
         if "answer" in json["questions"]:
             options = json["questions"]["answer"]["criteria"]
             others = [k for k, v in options.items() if v != "富士山"]
@@ -172,7 +181,35 @@ def test_unverified_quiz_is_never_used():
 
 
 def test_difficulty_rating_failure_does_not_block_the_quiz():
-    assert _run(FakeApi(score_error=RuntimeError("score not supported"))) is not None
+    with patch.object(quiz.random, "choice", side_effect=lambda seq: seq[-1]):
+        result = _run(FakeApi(score_error=RuntimeError("score not supported")))
+
+    # 見積もれなければ、指定した難易度を表示する
+    assert result.difficulty == 10
+
+
+def test_rated_difficulty_is_shown_instead_of_the_target():
+    with patch.object(quiz.random, "choice", side_effect=lambda seq: seq[-1]):
+        result = _run(FakeApi(scores=[6.5]))
+
+    assert result.difficulty == 8  # 7.5を四捨五入
+
+
+def test_quiz_rated_too_easy_is_made_again():
+    # 指定は7でも、判定モデルが3.3と見積もった問題(実際にあった例)は使わない
+    api = FakeApi(scores=[2.3, 3.5])
+
+    result = _run(api)
+
+    assert len(api.generated) == 2
+    assert result.difficulty == quiz.MIN_DIFFICULTY  # 4.5を四捨五入
+
+
+def test_only_too_easy_quizzes_gives_up():
+    api = FakeApi(scores=[2.3] * quiz.MAX_ATTEMPTS)
+
+    assert _run(api) is None
+    assert len(api.generated) == quiz.MAX_ATTEMPTS
 
 
 def test_parse_accepts_json_in_code_block():
@@ -395,7 +432,13 @@ def test_difficulty_stays_the_same_across_retries():
 
 
 def test_easy_difficulties_are_not_chosen():
-    chosen = {_run(FakeApi()).difficulty for _ in range(300)}
+    chosen = set()
+    for _ in range(300):
+        api = FakeApi()
+        _run(api)
+        prompt = api.generated[0][1]["contents"][0]["parts"][0]["text"]
+        line = next(line for line in prompt.splitlines() if line.startswith("難易度:"))
+        chosen.add(int(line.split("10段階中の")[1].split("(")[0]))
 
     assert chosen == set(range(5, 11))
 

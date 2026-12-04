@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import random
 from collections.abc import Sequence
 from typing import NamedTuple
@@ -356,10 +357,11 @@ async def find_problems(draft: _Draft, genre: str) -> list[str]:
     return problems
 
 
-async def log_rated_difficulty(draft: _Draft, difficulty: int) -> None:
-    """指定した難易度と、判定モデルが見積もった難易度をログに残す(難易度の調整用)。
+async def rate_difficulty(draft: _Draft, difficulty: int) -> int:
+    """判定モデルが見積もった難易度(1〜10の整数)を返す。
 
-    記録のためだけの処理なので、失敗しても出題は続ける。
+    Geminiは指定より簡単な問題を作りがちなので、表示にはこの値を使う。
+    見積もれなかったときは、指定した難易度 difficulty を返す(検証は済んでいるので出題は続ける)。
     """
     try:
         answers = await gemini_decision.decide(
@@ -379,6 +381,9 @@ async def log_rated_difficulty(draft: _Draft, difficulty: int) -> None:
         logger.info("Quiz difficulty: target=%d rated=%.1f", difficulty, rated)
     except Exception:
         logger.exception("Failed to rate quiz difficulty")
+        return difficulty
+    # round() は4.5を4にするので、四捨五入する。
+    return min(max(math.floor(rated + 0.5), 1), 10)
 
 
 async def create_quiz(
@@ -456,10 +461,14 @@ async def create_quiz(
             continue
 
         if not problems:
-            await log_rated_difficulty(draft, difficulty)
+            # 指定した難易度ではなく、見積もった難易度で判断・表示する。
+            rated = await rate_difficulty(draft, difficulty)
+            if rated < MIN_DIFFICULTY:
+                problems = ["too_easy"]
+        if not problems:
             return Quiz(
                 genre,
-                difficulty,
+                rated,
                 draft.question,
                 draft.choices,
                 draft.correct,
