@@ -35,6 +35,8 @@ def escape_markdown(text: str) -> str:
 QUIZ_TITLE = "🧠 今日のクイズ"
 # 答え合わせの投稿の見出し。再起動後に、投稿済みかを履歴で確認するのにも使う。
 REVEAL_TITLE = "📝 今日のクイズの答え合わせ"
+# ユーザーが /quizadd で投稿した問題に付ける目印。誰が投稿したかは出さない。
+USER_QUIZ_MARK = "📮 **メンバーから投稿された問題です**"
 
 
 def _numbered(title: str, number: int | None) -> str:
@@ -55,9 +57,11 @@ def _quiz_text(quiz: Quiz) -> str:
     choices = "\n".join(
         f"**{i}.** {escape_markdown(choice)}" for i, choice in enumerate(quiz.choices, 1)
     )
-    header = f"**ジャンル:** {quiz.genre}\n"
-    # ユーザーが投稿した問題には、難易度がない。
-    if quiz.difficulty != USER_QUIZ_DIFFICULTY:
+    # ユーザーが投稿した問題には、ジャンルと難易度がない。投稿者は出さない(匿名にする)。
+    if quiz.difficulty == USER_QUIZ_DIFFICULTY:
+        header = f"{USER_QUIZ_MARK}\n"
+    else:
+        header = f"**ジャンル:** {quiz.genre}\n"
         iq = IQ_LEVELS[quiz.difficulty]
         header += f"**難易度:** {quiz.difficulty}/10(IQ{iq}レベル)\n"
     return f"{header}\n{question}\n{choices}"

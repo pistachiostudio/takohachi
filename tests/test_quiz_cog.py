@@ -32,6 +32,7 @@ from libs.quiz import (
 from libs.utils import JST, now_jst
 from views.quiz import (
     REVEAL_TITLE,
+    USER_QUIZ_MARK,
     QuizButton,
     build_quiz_embed,
     build_quiz_view,
@@ -487,10 +488,25 @@ def test_waiting_user_quiz_is_not_listed_in_results():
 def test_user_quiz_embed_has_no_difficulty():
     embed = build_quiz_embed(_user_quiz("投稿"))
 
-    assert "みんなの投稿" in embed.description
+    assert embed.description.startswith(USER_QUIZ_MARK)
+    assert "ジャンル" not in embed.description
     assert "難易度" not in embed.description
     assert "IQ" not in embed.footer.text
     assert "Powered by" not in embed.footer.text
+
+
+def test_user_quiz_is_marked_but_anonymous():
+    quiz = _user_quiz("投稿")
+    with quiz_db.connect() as conn:
+        quiz_db.save_user_quiz(conn, "user-1234567890", quiz)
+
+    embeds = [build_quiz_embed(quiz), *build_reveal_embeds(quiz, 0.5)]
+
+    assert USER_QUIZ_MARK in embeds[0].description
+    assert USER_QUIZ_MARK in embeds[1].description  # 答え合わせにも付ける
+    # 投稿者が分かる情報(IDなど)は出さない
+    for embed in embeds:
+        assert "1234567890" not in str(embed.to_dict())
 
 
 def test_every_quiz_footer_invites_people_to_submit():
