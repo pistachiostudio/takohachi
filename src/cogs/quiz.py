@@ -32,7 +32,7 @@ from views.quiz_submit import QuizSubmission
 logger = logging.getLogger(__name__)
 
 # 作り置きしておく問題の数。GeminiやWikipediaが使えない日が続いても、この日数分は出題できる。
-STOCK_TARGET = 7
+STOCK_TARGET = 20
 # 作り置きがこの数より少なければ、軽量モデルも使い、この数になるまで続けて作る。
 STOCK_LOW = 3
 # 作り置きが STOCK_LOW 問以上あれば、この時間ごと(0時から数える)にだけ補充する。

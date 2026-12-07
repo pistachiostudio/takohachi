@@ -33,9 +33,13 @@ MAX_CHOICE_CHARS = 150
 MAX_EXPLANATION_CHARS = 1000
 MAX_SEARCH_TERMS = 4
 
-# 最近この数の問題で使ったジャンルは選ばない。サブカルチャー系とそれ以外のどちらも、
-# ジャンルの数をこれより多くして、選べるジャンルがなくならないようにする。
+# 最近この数の問題で使ったジャンルは、できるだけ選ばない。
 RECENT_GENRES = 10
+# 音楽・映画・アニメ・漫画に絞った、マニア向けの問題のジャンル(MANIA_RULES の指示を加える)
+MANIA_GENRES = [
+    "洋楽(マニアック)", "邦楽(マニアック)", "洋画(マニアック)", "邦画(マニアック)",
+    "アニメ(マニアック)", "漫画(マニアック)",
+]  # fmt: skip
 # 映画・音楽・文芸・アニメなどのサブカルチャー系のジャンル
 SUBCULTURE_GENRES = [
     "文学", "ミステリー・SF小説", "絵本・児童文学", "邦画", "洋画", "テレビドラマ", "特撮",
@@ -47,11 +51,15 @@ OTHER_GENRES = [
     "動物", "植物", "人体・医学", "心理学", "経済", "法律・政治", "IT・プログラミング",
     "発明・テクノロジー", "建築", "乗り物", "神話・宗教", "世界の文化", "一般常識",
 ]  # fmt: skip
-GENRES = [*SUBCULTURE_GENRES, *OTHER_GENRES]
-# サブカルチャー系の割合の目安。検証の通りやすさが違っても近づくように、最近の割合に合わせて
-# 選ぶ確率を変える。どちらかが通らないときに作成が止まらないように、確率には上限と下限がある。
-SUBCULTURE_RATIO = 0.5
-MIN_GROUP_CHANCE = 0.2
+GENRES = [*MANIA_GENRES, *SUBCULTURE_GENRES, *OTHER_GENRES]
+GENRE_GROUPS = {"mania": MANIA_GENRES, "subculture": SUBCULTURE_GENRES, "other": OTHER_GENRES}
+# グループごとの割合の目安。検証の通りやすさが違っても近づくように、最近の割合に合わせて
+# 選ぶ確率を変える。どれかが通らないときに作成が止まらないように、確率には下限がある
+# (目安にこの値を掛けたもの)。
+GROUP_RATIOS = {"mania": 0.25, "subculture": 0.25, "other": 0.5}
+MIN_GROUP_CHANCE = 0.4
+# 最近の割合と目安の差に、この値を掛けて確率に足す(大きいほど目安に戻りやすい)。
+GROUP_CORRECTION = 2
 
 # 難易度(1〜10)ごとの目安。プロンプトと判定モデルの両方で使う。
 DIFFICULTY_GUIDES = {
@@ -68,6 +76,8 @@ DIFFICULTY_GUIDES = {
 }
 # Geminiで作る問題の、一番低い難易度。判定モデルは1〜10で見積もるので、目安は1から残す。
 MIN_DIFFICULTY = 5
+# マニア向けの問題で目標にする、一番低い難易度(表示の下限は MIN_DIFFICULTY のまま)。
+MANIA_MIN_DIFFICULTY = 7
 # 難易度を「IQ〇〇レベル」と表示するための、お遊びの対応表(実際のIQとは関係ない)。
 IQ_LEVELS = {1: 80, 2: 85, 3: 90, 4: 95, 5: 100, 6: 110, 7: 120, 8: 130, 9: 140, 10: 150}
 
@@ -107,7 +117,22 @@ QUIZ_PROMPT = (
     "- 記事名は、同じ名前の別の記事と間違えない正式なものにすること"
     "(例:ギリシア神話の女神なら「ヘラ」ではなく「ヘーラー」)。\n"
     "- 指定された形のJSONだけを出力すること。\n"
-    "{avoid}"
+    "{extra}"
+)
+
+# マニア向けのジャンル(MANIA_GENRES)で加える指示。例の問題は、そのまま出さないように伝える。
+MANIA_RULES = (
+    "- この問題は、音楽・映画・アニメ・漫画に詳しいマニア向けのトリビアにすること。"
+    "アルバム名・収録曲・シングルの順番・メンバー・監督・スタッフ・出演者・声優・興行収入・"
+    "単行本の巻数・連載誌・主題歌・公開年など、作品やアーティストそのものについての"
+    "細かい事実を問うこと。\n"
+    "- 歴史的な意義・理論・文化論・評論など、アカデミックな要素は一切入れないこと。\n"
+    "- 誰でも知っている代表作や大ヒット曲を答えさせる問題は避け、ファンでも迷うような、"
+    "マニアックで細かい知識を問うこと。\n"
+    "- 問題の形の例(この形を参考にし、この問題そのものは出さないこと):"
+    "「ダフト・パンクの2枚目のスタジオ・アルバムは？」"
+    "「コーエン兄弟の監督作のうち、興行収入が最も高い作品は？」"
+    "「ちばてつや『のたり松太郎』の単行本は全何巻？」\n"
 )
 
 QUIZ_SCHEMA = {
@@ -288,29 +313,40 @@ def parse_quiz(text: str) -> _Draft:
     )
 
 
-def choose_is_subculture(recent_genres: list[str]) -> bool:
-    """次の問題をサブカルチャー系にするかを、最近の割合が目安に近づくように選ぶ。"""
+def choose_group(recent_genres: list[str]) -> str:
+    """次の問題のグループ(GENRE_GROUPS のキー)を、最近の割合が目安に近づくように選ぶ。"""
+    # みんなの投稿や、今は使っていないジャンルは数えない。
+    latest = [genre for genre in recent_genres if genre in GENRES][:RECENT_GENRES]
+    weights = []
+    for name, ratio in GROUP_RATIOS.items():
+        chance = ratio
+        if latest:
+            share = sum(genre in GENRE_GROUPS[name] for genre in latest) / len(latest)
+            chance += GROUP_CORRECTION * (ratio - share)
+        weights.append(max(chance, ratio * MIN_GROUP_CHANCE))
+    return random.choices(list(GROUP_RATIOS), weights)[0]
+
+
+def choose_genre(group: str, recent_genres: list[str]) -> str:
+    """グループの中から、最近使っていないジャンルを選ぶ。
+
+    すべて最近使っていれば、一番前に使ったジャンルを選ぶ。
+    """
+    genres = GENRE_GROUPS[group]
     latest = recent_genres[:RECENT_GENRES]
-    if not latest:
-        return random.random() < SUBCULTURE_RATIO
-    ratio = sum(genre in SUBCULTURE_GENRES for genre in latest) / len(latest)
-    chance = SUBCULTURE_RATIO + (SUBCULTURE_RATIO - ratio)
-    return random.random() < min(max(chance, MIN_GROUP_CHANCE), 1 - MIN_GROUP_CHANCE)
-
-
-def choose_genre(is_subculture: bool, recent_genres: list[str]) -> str:
-    """サブカルチャー系かそれ以外から、最近使っていないジャンルを選ぶ。"""
-    group = SUBCULTURE_GENRES if is_subculture else OTHER_GENRES
-    return random.choice([g for g in group if g not in recent_genres[:RECENT_GENRES]])
+    unused = [genre for genre in genres if genre not in latest]
+    if unused:
+        return random.choice(unused)
+    return max(genres, key=latest.index)
 
 
 def build_prompt(genre: str, difficulty: int, recent_questions: list[str]) -> str:
-    avoid = ""
+    extra = MANIA_RULES if genre in MANIA_GENRES else ""
     if recent_questions:
         listed = "\n".join(f"  - {q}" for q in recent_questions)
-        avoid += f"- 次の過去の問題と同じ、または似た問題は出さないこと:\n{listed}\n"
+        extra += f"- 次の過去の問題と同じ、または似た問題は出さないこと:\n{listed}\n"
     return QUIZ_PROMPT.format(
-        genre=genre, difficulty=difficulty, guide=DIFFICULTY_GUIDES[difficulty], avoid=avoid
+        genre=genre, difficulty=difficulty, guide=DIFFICULTY_GUIDES[difficulty], extra=extra
     )
 
 
@@ -408,15 +444,15 @@ async def create_quiz(
     recent = recent or []
     recent_genres = [genre for genre, _ in recent]
     recent_questions = [question for _, question in recent]
-    # 難易度はAIに任せると中くらいに偏るため、コード側で均等に選ぶ。
-    # 作り直しのたびに選び直すと、検証に通りやすい簡単な問題に偏るため、1回だけ選ぶ。
-    # サブカルチャー系にするかどうかも、同じ理由で1回だけ選ぶ。
-    difficulty = random.choice([d for d in DIFFICULTY_GUIDES if d >= MIN_DIFFICULTY])
-    is_subculture = choose_is_subculture(recent_genres)
+    # 作り直しのたびに選び直すと、検証に通りやすいグループや簡単な問題に偏るため、
+    # グループと難易度は1回だけ選ぶ。難易度はAIに任せると中くらいに偏るため、コード側で均等に選ぶ。
+    group = choose_group(recent_genres)
+    lowest = MANIA_MIN_DIFFICULTY if group == "mania" else MIN_DIFFICULTY
+    difficulty = random.choice([d for d in DIFFICULTY_GUIDES if d >= lowest])
 
     max_attempts = SAVING_MAX_ATTEMPTS if save_quota else MAX_ATTEMPTS
     for attempt in range(1, max_attempts + 1):
-        genre = choose_genre(is_subculture, recent_genres)
+        genre = choose_genre(group, recent_genres)
         try:
             try:
                 draft, model = await gemini.generate(

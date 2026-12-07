@@ -359,60 +359,98 @@ def test_prompt_avoids_recent_questions_and_genres():
     assert result.genre not in used
 
 
-# --- サブカルチャー系の割合 ---
+# --- ジャンルのグループと割合 ---
+
+
+def _prompts(api):
+    return [body["contents"][0]["parts"][0]["text"] for _, body in api.generated]
 
 
 def test_genres_never_run_out():
-    for group in (quiz.SUBCULTURE_GENRES, quiz.OTHER_GENRES):
-        assert len(group) > quiz.RECENT_GENRES
-        recent = group[: quiz.RECENT_GENRES]
-        assert quiz.choose_genre(group is quiz.SUBCULTURE_GENRES, recent) not in recent
+    for group, genres in quiz.GENRE_GROUPS.items():
+        recent = genres[: quiz.RECENT_GENRES]
+        genre = quiz.choose_genre(group, recent)
+        if len(genres) > quiz.RECENT_GENRES:
+            assert genre not in recent
+        else:
+            # すべて最近使っていれば、一番前に使ったジャンルを選ぶ
+            assert genre == recent[-1]
     assert len(set(quiz.GENRES)) == len(quiz.GENRES)
     assert set(quiz.OTHER_GENRES) >= quiz.UNSOURCED_GENRES
+    assert set(quiz.GROUP_RATIOS) == set(quiz.GENRE_GROUPS)
+    assert sum(quiz.GROUP_RATIOS.values()) == pytest.approx(1)
 
 
 @pytest.mark.parametrize(
-    ("subculture", "others", "chance"),
-    [(0, 0, 0.5), (5, 5, 0.5), (3, 7, 0.7), (7, 3, 0.3), (0, 10, 0.8), (10, 0, 0.2), (1, 0, 0.2)],
+    ("mania", "subculture", "others", "weights"),
+    [
+        (0, 0, 0, [0.25, 0.25, 0.5]),
+        (2, 3, 5, [0.35, 0.15, 0.5]),
+        (0, 0, 10, [0.75, 0.75, 0.2]),  # 下限は目安の4割
+        (6, 0, 0, [0.1, 0.75, 1.5]),
+    ],
 )
-def test_chance_follows_recent_ratio(subculture, others, chance):
-    recent = quiz.SUBCULTURE_GENRES[:subculture] + quiz.OTHER_GENRES[:others]
+def test_chance_follows_recent_ratio(mania, subculture, others, weights):
+    recent = (
+        quiz.MANIA_GENRES[:mania]
+        + quiz.SUBCULTURE_GENRES[:subculture]
+        + quiz.OTHER_GENRES[:others]
+    )
+    # みんなの投稿は数えない
+    recent = [quiz.USER_QUIZ_LABEL, *recent]
 
-    with patch("libs.quiz.random.random", return_value=chance - 0.01):
-        assert quiz.choose_is_subculture(recent)
-    with patch("libs.quiz.random.random", return_value=chance + 0.01):
-        assert not quiz.choose_is_subculture(recent)
+    with patch("libs.quiz.random.choices", return_value=["other"]) as choices:
+        quiz.choose_group(recent)
+
+    assert choices.call_args.args[1] == pytest.approx(weights)
 
 
-# (サブカルチャー系, それ以外)が、1回の作成で検証に通る確率
-@pytest.mark.parametrize("pass_rates", [(1.0, 1.0), (0.6, 0.9), (0.9, 0.6)])
-def test_about_half_of_the_quizzes_are_subculture(pass_rates):
+# グループ(マニア, サブカルチャー系, それ以外)ごとの、1回の作成で検証に通る確率
+@pytest.mark.parametrize("pass_rates", [(1.0, 1.0, 1.0), (0.6, 0.8, 0.9), (0.9, 0.6, 0.5)])
+def test_groups_follow_the_ratios(pass_rates):
     random.seed(0)
+    rates = dict(zip(quiz.GROUP_RATIOS, pass_rates, strict=True))
     history: list[str] = []  # 新しい順
-    while len(history) < 3000:
-        is_subculture = quiz.choose_is_subculture(history)
-        genre = quiz.choose_genre(is_subculture, history)
-        assert genre not in history[: quiz.RECENT_GENRES]
-        if random.random() < pass_rates[0 if is_subculture else 1]:
+    while len(history) < 4000:
+        group = quiz.choose_group(history)
+        genre = quiz.choose_genre(group, history)
+        if random.random() < rates[group]:
             history.insert(0, genre)
 
-    ratio = sum(genre in quiz.SUBCULTURE_GENRES for genre in history) / len(history)
-    assert 0.4 < ratio < 0.6
+    for group, ratio in quiz.GROUP_RATIOS.items():
+        share = sum(genre in quiz.GENRE_GROUPS[group] for genre in history) / len(history)
+        assert share == pytest.approx(ratio, abs=0.06)
 
 
-@pytest.mark.parametrize("is_subculture", [True, False])
-def test_group_stays_the_same_across_retries(is_subculture):
+@pytest.mark.parametrize("group", list(quiz.GENRE_GROUPS))
+def test_group_stays_the_same_across_retries(group):
     api = FakeApi(is_wrong=0.9)
-    with patch(
-        "libs.quiz.choose_is_subculture", side_effect=[is_subculture] + [not is_subculture] * 5
-    ):
+    with patch("libs.quiz.choose_group", side_effect=[group] + ["other"] * 5):
         _run(api)
 
-    group = quiz.SUBCULTURE_GENRES if is_subculture else quiz.OTHER_GENRES
-    prompts = [body["contents"][0]["parts"][0]["text"] for _, body in api.generated]
-    genres = [p.split("ジャンル: ")[1].splitlines()[0] for p in prompts]
+    genres = [p.split("ジャンル: ")[1].splitlines()[0] for p in _prompts(api)]
     assert len(genres) == quiz.MAX_ATTEMPTS
-    assert set(genres) <= set(group)
+    assert set(genres) <= set(quiz.GENRE_GROUPS[group])
+
+
+def test_mania_quiz_gets_extra_rules_and_is_hard():
+    for _ in range(30):
+        api = FakeApi()
+        with patch("libs.quiz.choose_group", return_value="mania"):
+            _run(api)
+        [prompt] = _prompts(api)
+        assert quiz.MANIA_RULES in prompt
+        level = int(prompt.split("10段階中の")[1].split("(")[0])
+        assert level >= quiz.MANIA_MIN_DIFFICULTY
+
+
+@pytest.mark.parametrize("group", ["subculture", "other"])
+def test_other_quizzes_have_no_mania_rules(group):
+    api = FakeApi()
+    with patch("libs.quiz.choose_group", return_value=group):
+        _run(api)
+
+    assert "マニア" not in _prompts(api)[0]
 
 
 def test_difficulty_stays_the_same_across_retries():
@@ -435,7 +473,8 @@ def test_easy_difficulties_are_not_chosen():
     chosen = set()
     for _ in range(300):
         api = FakeApi()
-        _run(api)
+        with patch("libs.quiz.choose_group", return_value="other"):
+            _run(api)
         prompt = api.generated[0][1]["contents"][0]["parts"][0]["text"]
         line = next(line for line in prompt.splitlines() if line.startswith("難易度:"))
         chosen.add(int(line.split("10段階中の")[1].split("(")[0]))
