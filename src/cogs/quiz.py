@@ -483,7 +483,7 @@ class Quiz(commands.Cog):
 
     @app_commands.command(
         name="quizranking",
-        description="カルチャー人間ランキング(クイズの正解数の上位5人)を表示します。",
+        description="カルチャー人間ランキング(クイズの正解数の上位10人)を表示します。",
     )
     async def quizranking(self, interaction: discord.Interaction):
         # DBを読むだけですぐ終わるので、受付(defer)はせずに返す。

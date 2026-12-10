@@ -1269,9 +1269,17 @@ def test_ranking_puts_correct_answers_first_then_the_number_of_answers():
     assert total == 4
     # 正答率が高くても、回答が少なければ下になる。正解がなくても、答えた人が上になる。
     assert [(e.user_id, e.correct, e.answered) for e in ranking] == [
-        (2, 3, 4), (1, 3, 3), (3, 1, 1), (4, 0, 4), (5, 0, 2),
+        (2, 3, 4), (1, 3, 3), (3, 1, 1), (4, 0, 4), (5, 0, 2), (6, 0, 1),
     ]  # fmt: skip
-    assert [e.rank for e in ranking] == [1, 2, 3, 4, 5]
+    assert [e.rank for e in ranking] == [1, 2, 3, 4, 5, 6]
+
+
+def test_ranking_shows_the_top_ten():
+    _save("2026-12-01")
+    for user_id in range(1, 13):
+        _answer("2026-12-01", user_id, True)
+
+    assert len(_ranking()[1]) == 10
 
 
 def test_same_results_share_a_rank():

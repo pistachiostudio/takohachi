@@ -266,7 +266,7 @@ _DAILY_QUIZ = (
 
 
 def get_ranking(
-    conn: sqlite3.Connection, first_date: str, last_date: str, limit: int = 5
+    conn: sqlite3.Connection, first_date: str, last_date: str, limit: int = 10
 ) -> tuple[int, list[RankEntry]]:
     """(出題した問題の数, 上位 limit 人) を返す。
 
