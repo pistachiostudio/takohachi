@@ -251,6 +251,49 @@ def get_stats(conn: sqlite3.Connection, user_id: int) -> tuple[int, int]:
     ).fetchone()
 
 
+class RankEntry(NamedTuple):
+    rank: int  # 順位(同じ成績なら同じ順位)
+    user_id: int
+    correct: int  # 正解数
+    answered: int  # 回答数
+
+
+# 出題日の形(2026-12-01)のIDの、集計対象の問題。first_date から last_date まで。
+_DAILY_QUIZ = (
+    "q.quiz_date between ? and ? and q.voided = 0 "
+    "and q.quiz_date glob '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'"
+)
+
+
+def get_ranking(
+    conn: sqlite3.Connection, first_date: str, last_date: str, limit: int = 5
+) -> tuple[int, list[RankEntry]]:
+    """(出題した問題の数, 上位 limit 人) を返す。
+
+    正解数が多い順に並べ、同じなら回答数が多い順にする(正答率は使わない)。
+    少ししか答えていない人が、正答率だけで上に来ないようにするため。
+    作り置きや /quizpost の問題、集計対象外にした問題は数えない。
+    """
+    total = conn.execute(
+        f"select count(*) from quizzes q where {_DAILY_QUIZ} and (q.message_id is not null "
+        "or exists (select 1 from quiz_answers a where a.quiz_date = q.quiz_date))",
+        (first_date, last_date),
+    ).fetchone()[0]
+    rows = conn.execute(
+        "select a.user_id, sum(a.is_correct) as correct, count(*) as answered "
+        f"from quiz_answers a join quizzes q on q.quiz_date = a.quiz_date where {_DAILY_QUIZ} "
+        "group by a.user_id order by correct desc, answered desc, a.user_id",
+        (first_date, last_date),
+    ).fetchall()
+    ranking: list[RankEntry] = []
+    for i, (user_id, correct, answered) in enumerate(rows[:limit]):
+        previous = ranking[-1] if ranking else None
+        same = previous and (previous.correct, previous.answered) == (correct, answered)
+        rank = previous.rank if same else i + 1
+        ranking.append(RankEntry(rank, int(user_id), correct, answered))
+    return total, ranking
+
+
 def quiz_number(conn: sqlite3.Connection, quiz_date: str, first_date: str) -> int:
     """quiz_date のクイズが、first_date から数えて何問目かを返す(1から始まる通し番号)。
 

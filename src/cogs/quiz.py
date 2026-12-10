@@ -24,6 +24,7 @@ from views.quiz import (
     QuizButton,
     build_quiz_embed,
     build_quiz_view,
+    build_ranking_embed,
     build_reveal_embeds,
     custom_id_prefix,
 )
@@ -142,6 +143,21 @@ def _load_reveal(quiz_date: str) -> tuple[quiz_db.StoredQuiz | None, float | Non
             quiz_db.get_accuracy(conn, quiz_date),
             quiz_db.quiz_number(conn, quiz_date, FIRST_QUIZ_DATE.isoformat()),
         )
+
+
+def _load_ranking(last_date: date) -> tuple[int, list[quiz_db.RankEntry]]:
+    with quiz_db.connect() as conn:
+        return quiz_db.get_ranking(conn, FIRST_QUIZ_DATE.isoformat(), last_date.isoformat())
+
+
+async def ranking_embeds(last_date: date) -> list[discord.Embed]:
+    """last_date までのランキングの埋め込み。作れなければ空のリスト(クイズの投稿は止めない)。"""
+    try:
+        total, ranking = await asyncio.to_thread(_load_ranking, last_date)
+    except Exception:
+        logger.exception("Failed to load the quiz ranking")
+        return []
+    return [build_ranking_embed(total, ranking, last_date)]
 
 
 def _void(quiz_date: str) -> bool:
@@ -420,7 +436,13 @@ class Quiz(commands.Cog):
             ):
                 self._revealed.add(quiz_date)
                 return
-            await channel.send(embeds=build_reveal_embeds(stored.quiz, accuracy, number))
+            # その日の回答も締め切ったので、今日までの成績のランキングを一緒に出す。
+            await channel.send(
+                embeds=[
+                    *build_reveal_embeds(stored.quiz, accuracy, number),
+                    *await ranking_embeds(now.date()),
+                ]
+            )
             self._revealed.add(quiz_date)
             logger.info("Quiz answer (%s) was posted", quiz_date)
         except Exception:
@@ -458,6 +480,22 @@ class Quiz(commands.Cog):
             ),
             ephemeral=True,
         )
+
+    @app_commands.command(
+        name="quizranking",
+        description="カルチャー人間ランキング(クイズの正解数の上位5人)を表示します。",
+    )
+    async def quizranking(self, interaction: discord.Interaction):
+        # DBを読むだけですぐ終わるので、受付(defer)はせずに返す。
+        # 読み込めなかったときは、本人にだけ伝える。
+        embeds = await ranking_embeds(now_jst().date())
+        if not embeds:
+            await interaction.response.send_message(
+                ":warning: ランキングを読み込めませんでした。少し待ってからもう一度試してください。",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(embeds=embeds)
 
     # --- ここからは管理者のみのコマンド(権限の考え方は cogs.currency と同じ) ---
 

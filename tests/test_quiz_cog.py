@@ -31,11 +31,13 @@ from libs.quiz import (
 )
 from libs.utils import JST, now_jst
 from views.quiz import (
+    RANKING_TITLE,
     REVEAL_TITLE,
     USER_QUIZ_MARK,
     QuizButton,
     build_quiz_embed,
     build_quiz_view,
+    build_ranking_embed,
     build_result_embed,
     build_reveal_embeds,
     escape_markdown,
@@ -1034,8 +1036,8 @@ def test_user_quiz_is_not_put_back_when_unsure():
 @pytest.mark.parametrize(
     ("environment", "expected"),
     [
-        ("production", {"quizadd", "quizstats", "quizvoid"}),
-        ("takohachi-pr-294", {"quizadd", "quizstats", "quizvoid", "quizpost"}),
+        ("production", {"quizadd", "quizstats", "quizranking", "quizvoid"}),
+        ("takohachi-pr-294", {"quizadd", "quizstats", "quizranking", "quizvoid", "quizpost"}),
     ],
 )
 def test_cog_registers_commands_and_loop(monkeypatch, environment, expected):
@@ -1235,3 +1237,129 @@ def test_numbered_answer_is_not_revealed_again_after_a_restart():
     message.author.id = 1
 
     assert _run_reveal(history=[message]).send.await_count == 0
+
+
+# --- ランキング ---
+
+
+def _answer(day, user_id, correct):
+    with quiz_db.connect() as conn:
+        quiz_db.record_answer(conn, day, user_id, QUIZ.correct if correct else 0)
+
+
+def _ranking(last="2026-12-31"):
+    with quiz_db.connect() as conn:
+        return quiz_db.get_ranking(conn, "2026-12-01", last)
+
+
+def test_ranking_puts_correct_answers_first_then_the_number_of_answers():
+    days = [f"2026-12-0{i}" for i in range(1, 5)]
+    for day in days:
+        _save(day)
+        with quiz_db.connect() as conn:
+            quiz_db.mark_posted(conn, day, 1)
+    # ユーザー: 正解の数, 不正解の数
+    results = {1: (3, 0), 2: (3, 1), 3: (1, 0), 4: (0, 4), 5: (0, 2), 6: (0, 1)}
+    for user_id, (right, wrong) in results.items():
+        for i, day in enumerate(days[: right + wrong]):
+            _answer(day, user_id, i < right)
+
+    total, ranking = _ranking()
+
+    assert total == 4
+    # 正答率が高くても、回答が少なければ下になる。正解がなくても、答えた人が上になる。
+    assert [(e.user_id, e.correct, e.answered) for e in ranking] == [
+        (2, 3, 4), (1, 3, 3), (3, 1, 1), (4, 0, 4), (5, 0, 2),
+    ]  # fmt: skip
+    assert [e.rank for e in ranking] == [1, 2, 3, 4, 5]
+
+
+def test_same_results_share_a_rank():
+    _save("2026-12-01")
+    for user_id in (1, 2, 3):
+        _answer("2026-12-01", user_id, user_id != 3)
+
+    assert [e.rank for e in _ranking()[1]] == [1, 1, 3]
+
+
+def test_ranking_counts_only_daily_quizzes_in_the_period():
+    for day in ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-01-555", "stock-1"]:
+        _save(day)
+        _answer(day, 1, True)
+    with quiz_db.connect() as conn:
+        quiz_db.void_quiz(conn, "2026-12-02")
+
+    total, [entry] = _ranking(last="2026-12-02")
+
+    # 集計対象外・期間外・/quizpost・作り置きの問題は数えない
+    assert (total, entry.correct, entry.answered) == (1, 1, 1)
+
+
+def test_ranking_embed_mentions_users():
+    ranking = [
+        quiz_db.RankEntry(1, 111, 3, 4),
+        quiz_db.RankEntry(1, 222, 3, 4),
+        quiz_db.RankEntry(3, 333, 0, 2),
+        quiz_db.RankEntry(4, 444, 0, 1),
+    ]
+
+    embed = build_ranking_embed(5, ranking, datetime(2026, 12, 9).date())
+
+    assert embed.title == RANKING_TITLE
+    lines = embed.description.splitlines()
+    assert lines[0] == "🥇 <@111>"
+    assert lines[1] == "　正解 **3**問・回答 4/5問・正答率 75%"
+    assert lines[2] == "🥇 <@222>"  # 同じ成績なら同じ順位
+    assert lines[4] == "🥉 <@333>"
+    assert lines[6] == "**4位** <@444>"
+    assert embed.footer.text.startswith("12/9までの5問の成績")
+
+
+def test_empty_ranking():
+    embed = build_ranking_embed(0, [], datetime(2026, 12, 9).date())
+
+    assert embed.description == "まだ回答がありません。"
+
+
+def test_morning_quiz_has_no_ranking():
+    _save(_today())
+    channel = FakeChannel()
+
+    _post_daily(_cog(), channel)
+
+    assert "embeds" not in channel.send.await_args.kwargs
+
+
+def test_answer_post_comes_with_the_ranking_until_today():
+    _save(REVEAL_DAY)
+    _press(1, user_id=9, quiz_date=REVEAL_DAY)
+
+    [embeds] = _revealed(_run_reveal())
+
+    assert embeds[-1].title == RANKING_TITLE
+    assert "<@9>" in embeds[-1].description
+
+
+def _run_quizranking(**globals_):
+    interaction = MagicMock()
+    interaction.response.send_message = AsyncMock()
+    with patch.dict(QuizCog.quizranking.callback.__globals__, globals_):
+        asyncio.run(QuizCog.quizranking.callback(_cog(), interaction))
+    return interaction.response.send_message.await_args
+
+
+def test_quizranking_shows_the_ranking_to_everyone():
+    _save(_today())
+    _answer(_today(), 10, True)
+
+    sent = _run_quizranking()
+
+    [embed] = sent.kwargs["embeds"]
+    assert "<@10>" in embed.description
+    assert not sent.kwargs.get("ephemeral")
+
+
+def test_quizranking_error_is_shown_only_to_the_user():
+    sent = _run_quizranking(_load_ranking=MagicMock(side_effect=RuntimeError("db")))
+
+    assert sent.kwargs["ephemeral"]
