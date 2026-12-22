@@ -13,7 +13,7 @@ from cogs.autodelete import CHANNEL_TTLS
 from cogs.wt_task import CHANNEL_ID
 from libs import quiz_db
 from libs.fallback_quizzes import get_fallback_quizzes
-from libs.gemini import PREFERRED_MODELS
+from libs.gemini import PREFERRED_MODELS, STOCK_MODELS
 from libs.morning import is_posted_today
 from libs.quiz import Quiz as QuizData
 from libs.quiz import create_quiz
@@ -389,7 +389,7 @@ class Quiz(commands.Cog):
                 stock_id = f"{quiz_db.STOCK_PREFIX}{now_jst():%Y%m%d%H%M%S%f}"
                 quiz = await self.prepare_quiz(
                     stock_id,
-                    models=None if is_low else PREFERRED_MODELS,
+                    models=STOCK_MODELS if is_low else PREFERRED_MODELS,
                     timeout=180,
                     save_quota=not is_low,
                 )

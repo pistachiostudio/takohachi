@@ -18,8 +18,11 @@ logger = logging.getLogger(__name__)
 # 実績のある3.8-flashと、軽量で別のGPU枠のため影響を受けにくい3.5-flash-liteへ順に落とす。
 # gemini-2.5-flash は2026年12月1日に廃止(3.5-flash-liteへ自動転送)されるため外した。
 GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
-# 急がない処理で先に使う、軽量モデル(flash-lite)を除いたモデル
-PREFERRED_MODELS = GEMINI_MODELS[:-1]
+# クイズの作り置きで使うモデル。gemini-helium(2026年12月18日に正式公開)を最初に試す。
+# 公開直後で503やタイムアウトが多いため、待たせられない処理(/dic や朝の雑学)では使わない。
+STOCK_MODELS = ["gemini-helium", *GEMINI_MODELS]
+# 作り置きに余裕があるときに使う、軽量モデル(flash-lite)を除いたモデル
+PREFERRED_MODELS = STOCK_MODELS[:-1]
 
 
 async def generate[T](

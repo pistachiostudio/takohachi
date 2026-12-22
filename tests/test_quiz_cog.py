@@ -18,7 +18,7 @@ from cogs.quiz import (
 )
 from libs import quiz_db, trivia
 from libs.fallback_quizzes import _ENTRIES, get_fallback_quizzes
-from libs.gemini import PREFERRED_MODELS
+from libs.gemini import PREFERRED_MODELS, STOCK_MODELS
 from libs.quiz import (
     GENRES,
     IQ_LEVELS,
@@ -883,7 +883,7 @@ def test_empty_stock_is_filled_quickly_with_all_models():
     stock, models = _fill_stock(0, [True, True, True])
 
     assert stock == STOCK_LOW
-    assert models == [None] * STOCK_LOW
+    assert models == [STOCK_MODELS] * STOCK_LOW
 
 
 def test_enough_stock_is_filled_slowly_with_better_models():
@@ -911,7 +911,7 @@ def _fill_hour_uses_gemini(hour, count):
 
 
 def test_filling_stops_after_a_failure_until_the_next_hour():
-    assert _fill_stock(0, [True, False]) == (1, [None, None])
+    assert _fill_stock(0, [True, False]) == (1, [STOCK_MODELS] * 2)
 
 
 def test_gemini_is_not_used_while_user_quizzes_are_waiting():
@@ -920,7 +920,7 @@ def test_gemini_is_not_used_while_user_quizzes_are_waiting():
 
     # 最後の投稿を出題したら、作り置きを再開する
     _claim(DAY)
-    assert _fill_stock(0, [True, False]) == (1, [None, None])
+    assert _fill_stock(0, [True, False]) == (1, [STOCK_MODELS] * 2)
 
 
 def test_full_stock_costs_nothing():

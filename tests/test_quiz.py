@@ -331,10 +331,10 @@ def test_calculation_quiz_must_be_solved_instead(check_facts, genre):
 
 
 def test_only_the_given_models_are_used():
-    api = FakeApi(outputs=["壊れたJSON"] * 6)
+    api = FakeApi(outputs=["壊れたJSON"] * 9)
 
     assert _run(api, models=gemini.PREFERRED_MODELS) is None
-    assert len(api.generated) == quiz.MAX_ATTEMPTS * 2
+    assert len(api.generated) == quiz.MAX_ATTEMPTS * len(gemini.PREFERRED_MODELS)
     assert not any("flash-lite" in url for url, _ in api.generated)
 
 
@@ -451,6 +451,23 @@ def test_other_quizzes_have_no_mania_rules(group):
         _run(api)
 
     assert "マニア" not in _prompts(api)[0]
+
+
+@pytest.mark.parametrize("genre", quiz.GENRES)
+def test_prompt_has_only_the_rules_for_its_genre(genre):
+    prompt = quiz.build_prompt(genre, 7, ["過去の{問題}"])
+
+    solving = genre in quiz.UNSOURCED_GENRES
+    assert (quiz.SOLVING_RULES in prompt) == solving
+    assert (quiz.SOURCE_RULES in prompt) == (not solving)
+    assert (quiz.WORK_RULES in prompt) == (genre not in quiz.OTHER_GENRES)
+    assert (quiz.MANIA_RULES in prompt) == (genre in quiz.MANIA_GENRES)
+    # 問題文に波かっこがあっても、そのまま入る
+    assert "- 過去の{問題}\n" in prompt
+
+
+def test_prompt_without_past_questions():
+    assert "過去の問題" not in quiz.build_prompt("宇宙", 7, [])
 
 
 def test_difficulty_stays_the_same_across_retries():
