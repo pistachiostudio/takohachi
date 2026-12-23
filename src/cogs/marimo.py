@@ -6,6 +6,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from settings import GUILD_ID
+from views.mention_post import respond_mention_post
 
 
 class Marimo(commands.Cog):
@@ -44,11 +45,9 @@ class Marimo(commands.Cog):
         )
 
         if slot_left == slot_center == slot_right:
-            embeds = [embed1, embed2]
+            await respond_mention_post(interaction, [embed1, embed2])
         else:
-            embeds = [embed1]
-
-        await interaction.response.send_message(embeds=embeds)
+            await interaction.response.send_message(embed=embed1)
 
 
 async def setup(bot: commands.Bot):

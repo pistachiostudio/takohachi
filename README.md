@@ -127,6 +127,7 @@ SSLADD_KEY=''
 
 # External APIs
 GEMINI_API_KEY=''           # 朝の雑学・クイズの生成と検証、/dic のあいまい検索 (Gemini / Gemini Decision)
+ANTHROPIC_API_KEY=''        # クイズの月間まとめの寸評 (Claude)。なければ Gemini で書く
 SPOTIFY_CLIENT_ID=''
 SPOTIFY_CLIENT_SECRET=''
 VALORANT_TOKEN=''           # HenrikDev API

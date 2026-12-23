@@ -107,19 +107,19 @@ def build_reveal_embeds(
     return [question, answer]
 
 
-RANKING_TITLE = "🏆 カルチャー人間ランキング"
-_MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
+RANKING_TITLE = "🏆 オールタイムカルチャー人間ランキング"
+RANK_MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
 
 def build_ranking_embed(
     total: int, ranking: list[quiz_db.RankEntry], last_date: date
 ) -> discord.Embed:
-    """クイズのランキング。ユーザーはメンションで表示する(埋め込みの中なので通知はされない)。
+    """クイズのランキング。ユーザーをメンションで表示するので、views.mention_post で投稿する。
 
     total は last_date までに出題した問題の数。
     """
     lines = [
-        f"{_MEDALS.get(entry.rank, f'**{entry.rank}位**')} <@{entry.user_id}>\n"
+        f"{RANK_MEDALS.get(entry.rank, f'**{entry.rank}位**')} <@{entry.user_id}>\n"
         f"　正解 **{entry.correct}**問・回答 {entry.answered}/{total}問・"
         f"正答率 {entry.correct / entry.answered:.0%}"
         for entry in ranking

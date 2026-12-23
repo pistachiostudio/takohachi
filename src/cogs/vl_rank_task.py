@@ -10,8 +10,9 @@ import httpx
 from discord.ext import commands, tasks
 
 from cogs import valorant_api
-from libs.morning import MORNING_TIMES, is_posted_today
+from libs.morning import MORNING_TIMES, is_message_posted_today
 from libs.utils import now_jst
+from views.mention_post import has_color, send_mention_post
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,13 @@ rank_badge_dict: dict[str, str] = {
 VALORANT_TOKEN = os.environ["VALORANT_TOKEN"]
 
 
+def is_rank_post(message: discord.Message) -> bool:
+    """ランクの投稿か。戦績は Components V2、誰もプレイしていない日の投稿は埋め込みで出している。"""
+    return has_color(message, EMBED_COLOR) or any(
+        embed.color == EMBED_COLOR for embed in message.embeds
+    )
+
+
 class RankTasks(commands.Cog):
     # 最後に処理を始めた(または投稿済みと確認した)日。2回目は、1回目で更新した記録と比べて
     # 「誰もプレイしていない」と誤って投稿してしまうため、同じ日に2回は処理しない。
@@ -95,9 +103,7 @@ class RankTasks(commands.Cog):
         today = now_jst()
         if self._handled_date == today.date():
             return
-        is_posted = await is_posted_today(
-            self.bot, CHANNEL_ID, today, lambda embed: embed.color == EMBED_COLOR
-        )
+        is_posted = await is_message_posted_today(self.bot, CHANNEL_ID, today, is_rank_post)
         self._handled_date = today.date()
         if is_posted:
             return
@@ -315,7 +321,7 @@ class RankTasks(commands.Cog):
 
             # プレイヤーごとに1投稿ずつ送信
             for player_info in player_infos:
-                await channel.send(embed=build_embed(player_info))
+                await send_mention_post(channel, [build_embed(player_info)])
         finally:
             await http.aclose()
             conn.close()

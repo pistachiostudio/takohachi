@@ -8,6 +8,7 @@ from discord.ext import commands
 from libs import google_sheets
 from libs.utils import now_jst
 from settings import GUILD_ID
+from views.mention_post import respond_mention_post
 
 YELLOW_CARD = "<:p05_card_yellow:934125477424140308>"
 RED_CARD = "<:p05_card_red:934125543111131187>"
@@ -42,7 +43,7 @@ class CardList(commands.Cog):
             timestamp=now_jst(),
             description="\n\n".join([*lines, f"[Check database]({DATABASE_URL})"]),
         )
-        await interaction.followup.send(embed=embed)
+        await respond_mention_post(interaction, [embed])
 
 
 async def setup(bot: commands.Bot):

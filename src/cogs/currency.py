@@ -6,6 +6,7 @@ from discord.ext import commands
 
 from libs.utils import now_jst
 from settings import GUILD_ID
+from views.mention_post import respond_mention_post
 
 DB_PATH = "/data/takohachi.db"
 BONUS_VALUE = 3000
@@ -122,7 +123,7 @@ class Currency(commands.Cog):
                 discord.Color.green(),
                 timestamp=now_jst(),
             )
-        await interaction.response.send_message(embed=embed)
+        await respond_mention_post(interaction, [embed])
 
     @app_commands.command(
         name="wallet", description="自分、もしくはサーバー内のユーザーの所持金を返します。"
@@ -137,8 +138,8 @@ class Currency(commands.Cog):
             money = get_money(conn, str(user.id)) or 0
         finally:
             conn.close()
-        await interaction.response.send_message(
-            embed=_embed(f"{user.mention} の所持金は {money:,} pisです。")
+        await respond_mention_post(
+            interaction, [_embed(f"{user.mention} の所持金は {money:,} pisです。")]
         )
 
     @app_commands.command(name="pay", description="ユーザーに送金します。")
@@ -173,7 +174,7 @@ class Currency(commands.Cog):
             message = (
                 f"所持金が足りません。\n{sender.mention} の所持金は {sender_money:,} pisです。"
             )
-        await interaction.response.send_message(embed=_embed(message))
+        await respond_mention_post(interaction, [_embed(message)])
 
     @app_commands.command(name="rich", description="お金持ちランキングを表示します。")
     async def rich(self, interaction: discord.Interaction):
@@ -190,8 +191,8 @@ class Currency(commands.Cog):
             )
         else:
             description = "⚠ 現在、pisを所持しているユーザーはいません。"
-        await interaction.response.send_message(
-            embed=_embed(description, title="おかねもちらんきんぐ")
+        await respond_mention_post(
+            interaction, [_embed(description, title="おかねもちらんきんぐ")]
         )
 
     # --- ここからは管理者のみのコマンド ---
@@ -235,7 +236,7 @@ class Currency(commands.Cog):
             message = f"{bonus_give_user.mention} はすでにボーナスを受け取っています。"
         else:
             message = f"{bonus_give_user.mention} に{BONUS_VALUE:,} pis ボーナスを配布しました。"
-        await interaction.response.send_message(embed=_embed(message))
+        await respond_mention_post(interaction, [_embed(message)])
 
     @app_commands.command(
         name="setmoney", description="[admin]指定したユーザーのmoneyを変更します。"
@@ -262,11 +263,8 @@ class Currency(commands.Cog):
             set_money(conn, str(set_user.id), str(set_user), bonus, amount)
         finally:
             conn.close()
-        await interaction.response.send_message(
-            embed=_embed(
-                f"{set_user.mention} の所持金を{amount:,} pisに更新しました。bonus_flagは{bonus}です。"
-            )
-        )
+        message = f"{set_user.mention} の所持金を{amount:,} pisに更新しました。bonus_flagは{bonus}です。"
+        await respond_mention_post(interaction, [_embed(message)])
 
 
 async def setup(bot: commands.Bot):

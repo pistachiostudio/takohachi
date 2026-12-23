@@ -8,6 +8,7 @@ import pytest
 from cogs.vl_rank_task import CHANNEL_ID, EMBED_COLOR, RankTasks
 from libs.morning import MORNING_TIMES
 from libs.utils import JST
+from views.mention_post import build_mention_view
 
 BOT_ID = 1
 NOW = datetime(2026, 12, 2, 7, 0, tzinfo=JST)
@@ -54,7 +55,7 @@ def test_ranking_is_tried_only_once_a_day(post_error):
 
 
 def test_ranking_is_posted_again_the_next_day():
-    with patch("cogs.vl_rank_task.is_posted_today", new=AsyncMock(return_value=False)):
+    with patch("cogs.vl_rank_task.is_message_posted_today", new=AsyncMock(return_value=False)):
         assert _run([NOW, NOW + timedelta(days=1)]) == 2
 
 
@@ -64,6 +65,14 @@ def test_ranking_is_sent_late_if_the_bot_was_down_at_seven():
 
 def test_ranking_is_not_repeated_after_a_restart():
     assert _run(history=[_message(color=None), _message()]) == 0
+
+
+@pytest.mark.parametrize(("color", "posted"), [(EMBED_COLOR, 0), (discord.Color.blue(), 1)])
+def test_components_post_is_found_after_a_restart(color, posted):
+    view = build_mention_view([discord.Embed(description="<@1>", color=color)])
+    message = MagicMock(author=MagicMock(id=BOT_ID), embeds=[], components=view.children)
+
+    assert _run(history=[message]) == posted
 
 
 @pytest.mark.parametrize(

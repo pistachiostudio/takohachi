@@ -27,15 +27,33 @@ async def is_posted_today(
     *,
     since: time = time(0),
 ) -> bool:
-    """再起動の前に、is_target に当てはまる今日の投稿をしていないかを、履歴で確認する。
+    """再起動の前に、is_target に当てはまる埋め込みを今日投稿していないかを、履歴で確認する。
 
     今日の since(日本時間)以降の投稿だけを調べる。
     """
+    return await is_message_posted_today(
+        bot,
+        channel_id,
+        today,
+        lambda message: any(map(is_target, message.embeds)),
+        since=since,
+    )
+
+
+async def is_message_posted_today(
+    bot: commands.Bot,
+    channel_id: int,
+    today: datetime,
+    is_target: Callable[[discord.Message], bool],
+    *,
+    since: time = time(0),
+) -> bool:
+    """is_posted_today と同じ確認を、埋め込みではなくメッセージで判定する。"""
     try:
         channel = bot.get_channel(channel_id)
         after = datetime.combine(today.date(), since, tzinfo=JST)
         async for message in channel.history(limit=200, after=after, oldest_first=False):
-            if message.author.id == bot.user.id and any(map(is_target, message.embeds)):
+            if message.author.id == bot.user.id and is_target(message):
                 return True
     except Exception:
         # 確認できないだけで投稿が出なくならないように、未投稿とみなす。

@@ -37,6 +37,13 @@ create table if not exists quiz_answers (
     answered_at text not null default current_timestamp,
     primary key (quiz_date, user_id)
 );
+-- 月間まとめ(cogs.quiz_monthly)。month は 2026-12 の形。寸評は投稿の前に作って保存しておく。
+create table if not exists quiz_monthly (
+    month text primary key,
+    comments text,
+    model text,
+    message_id text
+);
 -- 問題ごとの成績。回答から毎回計算するので、元のデータとずれない。
 -- まだ誰も答えていない問題の accuracy(正答率。0〜1)は null になる。
 create view if not exists quiz_results as
@@ -292,6 +299,83 @@ def get_ranking(
         rank = previous.rank if same else i + 1
         ranking.append(RankEntry(rank, int(user_id), correct, answered))
     return total, ranking
+
+
+class QuizRecord(NamedTuple):
+    quiz_date: str
+    genre: str
+    question: str
+    choices: list[str]
+    correct: int
+    message_id: str | None
+
+
+class AnswerRecord(NamedTuple):
+    quiz_date: str
+    user_id: int
+    choice: int
+    is_correct: bool
+    answered_at: str  # UTC
+
+
+def get_period(
+    conn: sqlite3.Connection, first_date: str, last_date: str
+) -> tuple[list[QuizRecord], list[AnswerRecord]]:
+    """期間内に出題した問題と、その回答を、どちらも出題日順に返す。対象は get_ranking と同じ。"""
+    quizzes = conn.execute(
+        "select q.quiz_date, q.genre, q.question, q.choices, q.correct, q.message_id "
+        f"from quizzes q where {_DAILY_QUIZ} and (q.message_id is not null "
+        "or exists (select 1 from quiz_answers a where a.quiz_date = q.quiz_date)) "
+        "order by q.quiz_date",
+        (first_date, last_date),
+    ).fetchall()
+    answers = conn.execute(
+        "select a.quiz_date, a.user_id, a.choice, a.is_correct, a.answered_at "
+        f"from quiz_answers a join quizzes q on q.quiz_date = a.quiz_date where {_DAILY_QUIZ} "
+        "order by a.quiz_date, a.user_id",
+        (first_date, last_date),
+    ).fetchall()
+    return (
+        [QuizRecord(d, g, q, json.loads(c), i, m) for d, g, q, c, i, m in quizzes],
+        [AnswerRecord(d, int(u), c, bool(ok), at) for d, u, c, ok, at in answers],
+    )
+
+
+class Monthly(NamedTuple):
+    comments: dict[int, str]  # ユーザーごとの寸評。まだなければ空
+    model: str | None  # 寸評を書いたモデル
+    message_id: str | None  # 投稿が完了するまではNone
+
+
+def get_monthly(conn: sqlite3.Connection, month: str) -> Monthly:
+    row = conn.execute(
+        "select comments, model, message_id from quiz_monthly where month = ?", (month,)
+    ).fetchone()
+    if row is None:
+        return Monthly({}, None, None)
+    comments = {int(user_id): text for user_id, text in json.loads(row[0] or "{}").items()}
+    return Monthly(comments, row[1], row[2])
+
+
+def save_monthly_comments(
+    conn: sqlite3.Connection, month: str, comments: dict[int, str], model: str
+) -> None:
+    with conn:
+        conn.execute(
+            "insert into quiz_monthly (month, comments, model) values (?, ?, ?) "
+            "on conflict (month) do update set comments = excluded.comments, "
+            "model = excluded.model",
+            (month, json.dumps(comments, ensure_ascii=False), model),
+        )
+
+
+def mark_monthly_posted(conn: sqlite3.Connection, month: str, message_id: int) -> None:
+    with conn:
+        conn.execute(
+            "insert into quiz_monthly (month, message_id) values (?, ?) "
+            "on conflict (month) do update set message_id = excluded.message_id",
+            (month, str(message_id)),
+        )
 
 
 def quiz_number(conn: sqlite3.Connection, quiz_date: str, first_date: str) -> int:

@@ -19,6 +19,7 @@ from libs.quiz import Quiz as QuizData
 from libs.quiz import create_quiz
 from libs.utils import JST, now_jst
 from settings import GUILD_ID
+from views.mention_post import respond_mention_post, send_mention_post
 from views.quiz import (
     REVEAL_TITLE,
     QuizButton,
@@ -436,15 +437,13 @@ class Quiz(commands.Cog):
             ):
                 self._revealed.add(quiz_date)
                 return
-            # その日の回答も締め切ったので、今日までの成績のランキングを一緒に出す。
-            await channel.send(
-                embeds=[
-                    *build_reveal_embeds(stored.quiz, accuracy, number),
-                    *await ranking_embeds(now.date()),
-                ]
-            )
+            await channel.send(embeds=build_reveal_embeds(stored.quiz, accuracy, number))
             self._revealed.add(quiz_date)
             logger.info("Quiz answer (%s) was posted", quiz_date)
+            # その日の回答も締め切ったので、続けて今日までの成績のランキングを出す。
+            # 投稿の形式が違い、一緒には送れない。失敗しても、答え合わせは出し直さない。
+            if embeds := await ranking_embeds(now.date()):
+                await send_mention_post(channel, embeds)
         except Exception:
             # ここで捕まえないとループが止まる。次の時刻に再試行する。
             logger.exception("Failed to post the quiz answer")
@@ -483,7 +482,7 @@ class Quiz(commands.Cog):
 
     @app_commands.command(
         name="quizranking",
-        description="カルチャー人間ランキング(クイズの正解数の上位10人)を表示します。",
+        description="オールタイムカルチャー人間ランキング(クイズの通算正解数の上位10人)を表示します。",
     )
     async def quizranking(self, interaction: discord.Interaction):
         # DBを読むだけですぐ終わるので、受付(defer)はせずに返す。
@@ -495,7 +494,7 @@ class Quiz(commands.Cog):
                 ephemeral=True,
             )
             return
-        await interaction.response.send_message(embeds=embeds)
+        await respond_mention_post(interaction, embeds)
 
     # --- ここからは管理者のみのコマンド(権限の考え方は cogs.currency と同じ) ---
 

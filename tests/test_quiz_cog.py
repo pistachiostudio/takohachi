@@ -1122,7 +1122,9 @@ def _run_reveal(times=(REVEAL_AT,), posted_at=REVEAL_AT.replace(hour=7), history
 
 
 def _revealed(channel):
-    return [call.kwargs["embeds"] for call in channel.send.await_args_list]
+    """答え合わせの投稿。ランキングの投稿は含まない。"""
+    calls = channel.send.await_args_list
+    return [call.kwargs["embeds"] for call in calls if "embeds" in call.kwargs]
 
 
 def test_reveal_starts_at_eight_pm_after_the_quiz_is_deleted():
@@ -1146,10 +1148,10 @@ def test_answer_waits_until_a_late_quiz_is_deleted():
     posted_at = REVEAL_AT.replace(hour=9, minute=30)
 
     channel = _run_reveal([REVEAL_AT, REVEAL_AT.replace(hour=21)], posted_at=posted_at)
-    assert channel.send.await_count == 0
+    assert len(_revealed(channel)) == 0
 
     channel = _run_reveal([REVEAL_AT.replace(hour=22)], posted_at=posted_at)
-    assert channel.send.await_count == 1
+    assert len(_revealed(channel)) == 1
 
 
 def test_voided_quiz_is_not_revealed():
@@ -1175,13 +1177,13 @@ def test_answer_is_not_revealed_again_after_a_restart():
 
     channel = _run_reveal(history=[_reveal_message(author_id=2), _reveal_message()])
 
-    assert channel.send.await_count == 0
+    assert len(_revealed(channel)) == 0
 
 
 def test_answer_by_another_bot_does_not_count():
     _save(REVEAL_DAY)
 
-    assert _run_reveal(history=[_reveal_message(author_id=2)]).send.await_count == 1
+    assert len(_revealed(_run_reveal(history=[_reveal_message(author_id=2)]))) == 1
 
 
 def test_failed_reveal_is_retried_later():
@@ -1192,7 +1194,8 @@ def test_failed_reveal_is_retried_later():
         send_error=[error, MagicMock(id=555)],
     )
 
-    assert channel.send.await_count == 2
+    # 1回目は失敗、2回目は成功。成功したあとは出し直さない
+    assert len(_revealed(channel)) == 2
 
 
 def _number(day):
@@ -1342,15 +1345,32 @@ def test_answer_post_comes_with_the_ranking_until_today():
     _save(REVEAL_DAY)
     _press(1, user_id=9, quiz_date=REVEAL_DAY)
 
-    [embeds] = _revealed(_run_reveal())
+    answer, ranking = _run_reveal().send.await_args_list
 
-    assert embeds[-1].title == RANKING_TITLE
-    assert "<@9>" in embeds[-1].description
+    assert "embeds" in answer.kwargs
+    [container] = ranking.kwargs["view"].children
+    [text] = container.children
+    assert text.content.startswith(f"## {RANKING_TITLE}\n")
+    assert "<@9>" in text.content
+
+
+def test_failed_ranking_does_not_repeat_the_answer():
+    _save(REVEAL_DAY)
+
+    channel = _run_reveal(
+        [REVEAL_AT, REVEAL_AT + timedelta(minutes=10)],
+        send_error=[MagicMock(id=555), RuntimeError("down")],
+    )
+
+    assert channel.send.await_count == 2
+    assert len(_revealed(channel)) == 1
 
 
 def _run_quizranking(**globals_):
     interaction = MagicMock()
+    interaction.response.is_done.return_value = False
     interaction.response.send_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
     with patch.dict(QuizCog.quizranking.callback.__globals__, globals_):
         asyncio.run(QuizCog.quizranking.callback(_cog(), interaction))
     return interaction.response.send_message.await_args
@@ -1362,8 +1382,7 @@ def test_quizranking_shows_the_ranking_to_everyone():
 
     sent = _run_quizranking()
 
-    [embed] = sent.kwargs["embeds"]
-    assert "<@10>" in embed.description
+    assert "<@10>" in str(sent.kwargs["view"].to_components())
     assert not sent.kwargs.get("ephemeral")
 
 
