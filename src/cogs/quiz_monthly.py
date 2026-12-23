@@ -1,37 +1,35 @@
 import asyncio
 import logging
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 import discord
 from discord.ext import commands, tasks
 
-from cogs.quiz import FIRST_QUIZ_DATE, is_production
+from cogs.quiz import FIRST_QUIZ_DATE, QUIZ_LIFETIME, REVEAL_TIMES, is_production
 from cogs.wt_task import CHANNEL_ID
 from libs import claude, quiz_db
 from libs.gemini import PREFERRED_MODELS, STOCK_MODELS
 from libs.morning import is_message_posted_today
 from libs.quiz_monthly import Summary, summarize, write_comments
-from libs.utils import JST, now_jst
+from libs.utils import JST, is_last_day_of_month, now_jst
 from settings import GUILD_ID
 from views.mention_post import has_title, send_mention_post
 from views.quiz_monthly import build_monthly_embeds, monthly_title
 
 logger = logging.getLogger(__name__)
 
-# 月末に寸評を作る時刻。その日のクイズの回答が締め切られ、20時に答え合わせを出したあとに始める。
-# 作れたら、残りの時刻には何もしない。最後の時刻は、0時の投稿に間に合うように余裕を見る。
-COMMENT_TIMES = [
-    *[time(hour, minute, tzinfo=JST) for hour in range(20, 24) for minute in (0, 30)][1:],
-    time(23, 45, tzinfo=JST),
-]
+# 寸評を作る時刻(月の最終日)。その日のクイズの投稿が消えて回答が締め切られる19:20ごろから、
+# まとめを投稿する20時までに作る。作れたら、残りの時刻には何もしない。
+COMMENT_TIMES = [time(19, minute, tzinfo=JST) for minute in (25, 35, 45, 55)]
 # Claudeの失敗が一時的なものなら、この時刻まではClaudeだけで試し直す。過ぎたらGeminiも使う。
-GEMINI_TIME = time(22, 0)
-# 最後の挑戦とみなす時刻。Geminiの軽量モデルも使う。
-LAST_CHANCE_TIME = time(23, 45)
-# まとめを投稿する時刻(毎月1日)。最初の時刻に投稿できなければ、残りの時刻に再試行する。
+GEMINI_TIME = time(19, 35)
+# この時刻からは、Geminiの軽量モデルも使う。
+LAST_CHANCE_TIME = time(19, 45)
+# まとめを投稿する時刻。月の最終日は、答え合わせ(REVEAL_TIMES)のすぐあとに出す。
+# 出せなければ、翌日(1日)に再試行する。最終日の深夜に出したクイズも、1日の13時には締め切られる。
 POST_TIMES = [
-    *[time(0, minute, tzinfo=JST) for minute in range(0, 60, 10)],
-    *[time(hour, tzinfo=JST) for hour in range(1, 12)],
+    *[at.replace(second=30) for at in REVEAL_TIMES],
+    *[time(hour, tzinfo=JST) for hour in range(14)],
 ]
 
 
@@ -48,6 +46,15 @@ def _load_summary(month: date) -> Summary | None:
         quizzes, answers = quiz_db.get_period(conn, first, last)
         _, ranking = quiz_db.get_ranking(conn, first, last)
     return summarize(month, quizzes, answers, ranking)
+
+
+def _is_closed(day: date, now: datetime) -> bool:
+    """day のクイズの回答が締め切られたか。まとめに答えを載せてもよいかの確認に使う。"""
+    with quiz_db.connect() as conn:
+        stored = quiz_db.get_quiz(conn, day.isoformat())
+    if stored is None or stored.message_id is None:
+        return True
+    return now >= discord.utils.snowflake_time(int(stored.message_id)) + QUIZ_LIFETIME
 
 
 def _load_monthly(month: date) -> quiz_db.Monthly:
@@ -83,7 +90,7 @@ async def _write_comments(summary: Summary, now: time) -> tuple[dict[int, str], 
 
 
 class QuizMonthly(commands.Cog):
-    """毎月1日の0時に、前の月のクイズのまとめを投稿する(本番だけ)。"""
+    """月の最終日の20時に、その月のクイズのまとめを投稿する(本番だけ)。"""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -101,9 +108,10 @@ class QuizMonthly(commands.Cog):
 
     @tasks.loop(time=COMMENT_TIMES)
     async def prepare_comments(self):
-        """月末の夜に、その月の寸評を作って保存する(再起動しても作り直さずに済むように)。"""
-        now = now_jst()
-        if (now + timedelta(days=1)).day != 1:
+        """月の最終日に、その月の寸評を作って保存する(再起動しても作り直さずに済むように)。"""
+        # 予定の時刻のわずかに前に呼ばれても、その時刻の処理と判定できるようにする。
+        now = now_jst() + timedelta(seconds=30)
+        if not is_last_day_of_month(now.date()):
             return
         month = now.date().replace(day=1)
         try:
@@ -123,15 +131,22 @@ class QuizMonthly(commands.Cog):
 
     @tasks.loop(time=POST_TIMES)
     async def post_summary(self):
-        """1日の0時に、前の月のまとめを投稿する。寸評がなくても、数字だけで投稿する。"""
+        """答え合わせのあとに、その月のまとめを投稿する。寸評がなくても、数字だけで投稿する。"""
         # 0時ちょうどのわずかに前に呼ばれても、1日と判定できるようにする。
         now = now_jst() + timedelta(seconds=30)
-        if now.day != 1:
+        last_day = now.date() - timedelta(days=1) if now.day == 1 else now.date()
+        if not is_last_day_of_month(last_day):
             return
-        month = (now.date() - timedelta(days=1)).replace(day=1)
+        month = last_day.replace(day=1)
         if month in self._done:
             return
         try:
+            if now.date() == last_day:
+                # 答え合わせより先に出さない。まだなら、次の時刻に試し直す。
+                if not self.bot.get_cog("Quiz").is_revealed(last_day):
+                    return
+            elif not await asyncio.to_thread(_is_closed, last_day, now):
+                return
             monthly = await asyncio.to_thread(_load_monthly, month)
             summary = await asyncio.to_thread(_load_summary, month)
             if monthly.message_id or summary is None:
@@ -141,7 +156,11 @@ class QuizMonthly(commands.Cog):
             # エラーになっても実際には投稿できていた場合や、記録の前に再起動した場合に備える。
             title = monthly_title(month.month)
             if await is_message_posted_today(
-                self.bot, CHANNEL_ID, now, lambda message: has_title(message, title)
+                self.bot,
+                CHANNEL_ID,
+                datetime.combine(last_day, REVEAL_TIMES[0]),
+                lambda message: has_title(message, title),
+                since=REVEAL_TIMES[0].replace(tzinfo=None),
             ):
                 self._done.add(month)
                 return

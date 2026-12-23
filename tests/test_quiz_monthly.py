@@ -10,6 +10,7 @@ import httpx2
 import pytest
 
 from cogs import quiz_monthly as cog_module
+from cogs.quiz import QUIZ_LIFETIME, REVEAL_TIMES
 from cogs.quiz_monthly import COMMENT_TIMES, POST_TIMES, QuizMonthly, _load_summary
 from libs import claude, quiz_db, quiz_monthly
 from libs.gemini import PREFERRED_MODELS, STOCK_MODELS
@@ -21,7 +22,8 @@ from views.quiz_monthly import build_monthly_embeds, monthly_title
 
 MONTH = date(2027, 1, 1)
 DAYS = [MONTH + timedelta(days=i) for i in range(12)]
-NIGHT = datetime(2027, 1, 31, 20, 30, tzinfo=JST)
+NIGHT = datetime(2027, 1, 31, 19, 25, tzinfo=JST)
+EVENING = datetime(2027, 1, 31, 20, 0, 30, tzinfo=JST)
 MIDNIGHT = datetime(2027, 2, 1, 0, 0, tzinfo=JST)
 # 正解は常に1番目(0)。ALICE は全問正解、BOB は最初の1問だけ間違い、CAROL は3問だけ回答
 ALICE, BOB, CAROL = 111, 222, 333
@@ -290,7 +292,7 @@ BUSY = _status_error(529)
 
 
 def test_comments_are_written_once_by_claude(month):
-    assert _prepare([NIGHT, NIGHT + timedelta(minutes=30)], OK) == [None]
+    assert _prepare([NIGHT, NIGHT + timedelta(minutes=10)], OK) == [None]
     assert _saved() == quiz_db.Monthly({ALICE: "a", BOB: "b"}, "model", None)
 
 
@@ -299,7 +301,8 @@ def test_comments_are_written_only_on_the_last_day(month):
 
 
 def test_busy_claude_is_retried_before_using_gemini(month):
-    times = [NIGHT, NIGHT.replace(hour=22, minute=0)]
+    # 予定の時刻のわずかに前に呼ばれても、その時刻の処理をする
+    times = [NIGHT, NIGHT.replace(minute=34, second=59)]
 
     assert _prepare(times, BUSY, BUSY, OK) == [None, None, PREFERRED_MODELS]
     assert _saved().model == "model"
@@ -310,22 +313,26 @@ def test_gemini_is_used_at_once_when_claude_is_not_available(month):
 
 
 def test_light_model_is_used_at_the_last_chance(month):
-    last = NIGHT.replace(hour=23, minute=45)
+    last = NIGHT.replace(minute=45)
 
     assert _prepare([last], BUSY, RuntimeError()) == [None, STOCK_MODELS]
     assert _saved().comments == {}
 
 
 def test_schedule():
-    assert COMMENT_TIMES[0] == time(20, 30, tzinfo=JST)
-    assert COMMENT_TIMES[-2:] == [time(23, 30, tzinfo=JST), time(23, 45, tzinfo=JST)]
-    assert POST_TIMES[0] == time(0, tzinfo=JST)
+    # 寸評は、朝7時のクイズが締め切られてから、まとめを投稿するまでに作る
+    closed = (datetime(2027, 1, 31, 7, 3, tzinfo=JST) + QUIZ_LIFETIME).timetz()
+    assert closed < COMMENT_TIMES[0]
+    assert COMMENT_TIMES[-1] < POST_TIMES[0]
+    # まとめは、答え合わせの30秒後に出す
+    assert REVEAL_TIMES[0] == time(20, tzinfo=JST)
+    assert POST_TIMES[0] == time(20, 0, 30, tzinfo=JST)
 
 
 # --- 投稿 ---
 
 
-def _post(times=(MIDNIGHT,), send=None, history=()):
+def _post(times=(EVENING,), send=None, history=(), revealed=(True,)):
     async def _history(**_):
         for message in history:
             yield message
@@ -334,6 +341,7 @@ def _post(times=(MIDNIGHT,), send=None, history=()):
     channel.send = AsyncMock(side_effect=send or [MagicMock(id=555)])
     bot = MagicMock()
     bot.get_channel.return_value = channel
+    bot.get_cog.return_value.is_revealed.side_effect = [*revealed, *[True] * len(times)]
     cog = QuizMonthly(bot)
     with patch.object(cog_module, "now_jst", MagicMock(side_effect=times)):
         for _ in times:
@@ -344,7 +352,7 @@ def _post(times=(MIDNIGHT,), send=None, history=()):
 def test_summary_is_posted_once_with_saved_comments(month):
     _prepare([NIGHT], OK)
 
-    _, channel = _post([MIDNIGHT, MIDNIGHT + timedelta(minutes=10)])
+    _, channel = _post([EVENING, EVENING + timedelta(minutes=10), MIDNIGHT])
 
     [call] = channel.send.await_args_list
     assert len(call.kwargs["view"].children) == 3
@@ -366,11 +374,31 @@ def test_summary_is_posted_when_called_slightly_early(month):
 
 
 def test_summary_is_not_posted_on_other_days(month):
-    assert _post([MIDNIGHT + timedelta(days=1)])[1].send.await_count == 0
+    times = [EVENING - timedelta(days=1), MIDNIGHT + timedelta(days=1)]
+
+    assert _post(times)[1].send.await_count == 0
+
+
+def test_summary_waits_for_the_answer_of_the_day(month):
+    times = [EVENING, EVENING + timedelta(minutes=10)]
+
+    assert _post(times[:1], revealed=[False])[1].send.await_count == 0
+    assert _post(times, revealed=[False, True])[1].send.await_count == 1
+
+
+@pytest.mark.parametrize(("posted_at", "count"), [(7, 1), (13, 0)])
+def test_missed_summary_is_posted_the_next_day_after_the_quiz_is_closed(month, posted_at, count):
+    """最終日のクイズがまだ回答できるなら、答えを載せたまとめは出さない。"""
+    _add_quiz(EVENING.date(), answers=[(ALICE, 0)])
+    with quiz_db.connect() as conn:
+        message_id = discord.utils.time_snowflake(EVENING.replace(hour=posted_at))
+        quiz_db.mark_posted(conn, EVENING.date().isoformat(), message_id)
+
+    assert _post([MIDNIGHT])[1].send.await_count == count
 
 
 def test_failed_post_is_retried(month):
-    times = [MIDNIGHT, MIDNIGHT + timedelta(minutes=10)]
+    times = [EVENING, MIDNIGHT]
 
     _, channel = _post(times, send=[RuntimeError("down"), MagicMock(id=555)])
 
@@ -384,7 +412,8 @@ def test_unrecorded_post_is_found_in_the_history(month):
     bot = MagicMock()
     message.author.id = bot.user.id
 
-    async def history(**_):
+    async def history(after, **_):
+        assert after == EVENING.replace(second=0)
         yield message
 
     bot.get_channel.return_value = MagicMock(history=history, send=AsyncMock())

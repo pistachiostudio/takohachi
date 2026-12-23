@@ -1,7 +1,7 @@
 import logging
 import random
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib import parse
 
 import httpx
@@ -22,6 +22,10 @@ USER_AGENT = (
 
 def now_jst() -> datetime:
     return datetime.now(JST)
+
+
+def is_last_day_of_month(day: date) -> bool:
+    return (day + timedelta(days=1)).day == 1
 
 
 def get_what_today(this_month: int, this_day: int) -> str:

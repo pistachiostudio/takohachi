@@ -17,7 +17,7 @@ from libs.gemini import PREFERRED_MODELS, STOCK_MODELS
 from libs.morning import is_posted_today
 from libs.quiz import Quiz as QuizData
 from libs.quiz import create_quiz
-from libs.utils import JST, now_jst
+from libs.utils import JST, is_last_day_of_month, now_jst
 from settings import GUILD_ID
 from views.mention_post import respond_mention_post, send_mention_post
 from views.quiz import (
@@ -199,6 +199,10 @@ class Quiz(commands.Cog):
         self.catch_up.cancel()
         self.reveal.cancel()
         self.bot.remove_dynamic_items(QuizButton)
+
+    def is_revealed(self, day: date) -> bool:
+        """day の答え合わせが済んだか(投稿しないと決めた日も含む)。"""
+        return day.isoformat() in self._revealed
 
     async def _find_posted(
         self, channel: discord.abc.Messageable, quiz_date: str
@@ -442,6 +446,9 @@ class Quiz(commands.Cog):
             logger.info("Quiz answer (%s) was posted", quiz_date)
             # その日の回答も締め切ったので、続けて今日までの成績のランキングを出す。
             # 投稿の形式が違い、一緒には送れない。失敗しても、答え合わせは出し直さない。
+            # 月の最終日は、代わりに cogs.quiz_monthly がその月のランキングを出す。
+            if is_last_day_of_month(now.date()):
+                return
             if embeds := await ranking_embeds(now.date()):
                 await send_mention_post(channel, embeds)
         except Exception:

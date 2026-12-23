@@ -1354,6 +1354,19 @@ def test_answer_post_comes_with_the_ranking_until_today():
     assert "<@9>" in text.content
 
 
+def test_last_day_of_the_month_has_no_ranking():
+    day = datetime(2026, 12, 31, 20, 0, tzinfo=JST)
+    _save(day.date().isoformat())
+    with quiz_db.connect() as conn:
+        posted_at = discord.utils.time_snowflake(day.replace(hour=7))
+        quiz_db.mark_posted(conn, day.date().isoformat(), posted_at)
+
+    # 月間まとめ(cogs.quiz_monthly)が、代わりにその月のランキングを出す
+    [call] = _run_reveal([day], posted_at=None).send.await_args_list
+
+    assert "embeds" in call.kwargs
+
+
 def test_failed_ranking_does_not_repeat_the_answer():
     _save(REVEAL_DAY)
 
