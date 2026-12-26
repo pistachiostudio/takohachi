@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -57,6 +58,37 @@ def test_mentions_are_allowed_only_by_the_edit(error):
     # 編集に失敗しても、投稿はできているので成功として扱う
     assert asyncio.run(send_mention_post(channel, [EMBED])) is message
     _check(channel.send.await_args, message.edit.await_args)
+
+
+def test_mentions_are_logged_after_the_edit(caplog):
+    # 1: 情報が返り、サーバーにいる / 2: 情報が返らず、サーバーにいるがチャンネルを見られない /
+    # 3: 情報が返らず、サーバーにいない
+    members = {1: MagicMock(can_view=True), 2: MagicMock(can_view=False)}
+    edited = MagicMock(mentions=[MagicMock(id=1)], jump_url="https://discord.test/1")
+    edited.guild.get_member.side_effect = members.get
+    edited.channel.permissions_for.side_effect = lambda member: MagicMock(
+        view_channel=member.can_view
+    )
+    message = MagicMock(edit=AsyncMock(return_value=edited))
+    channel = MagicMock(send=AsyncMock(return_value=message))
+    embed = discord.Embed(description="<@1> <@2> <@3> <@1>")
+
+    with caplog.at_level(logging.INFO, logger="views.mention_post"):
+        asyncio.run(send_mention_post(channel, [embed]))
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Mention check: user=1 resolved=True member=True can_view=True https://discord.test/1",
+        "Mention check: user=2 resolved=False member=True can_view=False https://discord.test/1",
+        "Mention check: user=3 resolved=False member=False can_view=False https://discord.test/1",
+    ]
+
+
+def test_failure_of_the_log_does_not_affect_the_post():
+    edited = MagicMock(mentions=None)
+    message = MagicMock(edit=AsyncMock(return_value=edited))
+    channel = MagicMock(send=AsyncMock(return_value=message))
+
+    assert asyncio.run(send_mention_post(channel, [EMBED])) is message
 
 
 @pytest.mark.parametrize("deferred", [False, True])

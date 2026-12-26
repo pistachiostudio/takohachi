@@ -8,6 +8,7 @@ Components V2 の投稿を、あとから編集してメンションを許可す
 """
 
 import logging
+import re
 
 import discord
 
@@ -60,6 +61,27 @@ def has_color(message: discord.Message, color: discord.Color) -> bool:
     return any(getattr(item, "accent_color", None) == color for item in message.components)
 
 
+def _log_mentions(message: discord.Message, embeds: list[discord.Embed]) -> None:
+    """メンションが「@不明なユーザー」と表示される原因を調べるためのログ。
+
+    編集のあとにDiscordが相手の情報を返したか(resolved)、相手がサーバーにいるか(member)、
+    そのチャンネルを見られるか(can_view)を、相手ごとに残す。
+    """
+    text = "\n".join(map(embed_text, embeds))
+    resolved = {user.id for user in message.mentions}
+    for user_id in dict.fromkeys(map(int, re.findall(r"<@!?(\d+)>", text))):
+        member = message.guild.get_member(user_id) if message.guild else None
+        can_view = member is not None and message.channel.permissions_for(member).view_channel
+        logger.info(
+            "Mention check: user=%s resolved=%s member=%s can_view=%s %s",
+            user_id,
+            user_id in resolved,
+            member is not None,
+            can_view,
+            message.jump_url,
+        )
+
+
 async def send_mention_post(
     channel: discord.abc.Messageable, embeds: list[discord.Embed]
 ) -> discord.Message:
@@ -67,10 +89,18 @@ async def send_mention_post(
     view = build_mention_view(embeds, suffix=_INVISIBLE)
     message = await channel.send(view=view, allowed_mentions=_NO_MENTIONS, silent=True)
     try:
-        await message.edit(view=build_mention_view(embeds), allowed_mentions=_USER_MENTIONS)
+        edited = await message.edit(
+            view=build_mention_view(embeds), allowed_mentions=_USER_MENTIONS
+        )
     except Exception:
         # 投稿はできているので、失敗にはしない(一部の端末で名前がIDのままになるだけ)。
         logger.exception("Failed to resolve the mentions in message %s", message.id)
+        return message
+    try:
+        _log_mentions(edited, embeds)
+    except Exception:
+        # 調査用のログなので、失敗しても投稿には影響させない。
+        logger.exception("Failed to check the mentions in message %s", message.id)
     return message
 
 
