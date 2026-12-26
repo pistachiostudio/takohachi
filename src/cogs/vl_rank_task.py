@@ -321,7 +321,7 @@ class RankTasks(commands.Cog):
 
             # プレイヤーごとに1投稿ずつ送信
             for player_info in player_infos:
-                await send_mention_post(channel, [build_embed(player_info)])
+                await send_mention_post(channel, [build_embed(player_info)], badge=True)
         finally:
             await http.aclose()
             conn.close()

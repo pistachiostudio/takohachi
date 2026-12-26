@@ -38,7 +38,6 @@ INITIAL_EXTENSIONS = [
     "cogs.quiz_monthly",
     "cogs.spotify",
     "cogs.text_channel",
-    "cogs.mention_check",
     "cogs.trigger",
     "cogs.what_today",
 ]
