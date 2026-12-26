@@ -64,7 +64,7 @@ def has_color(message: discord.Message, color: discord.Color) -> bool:
 def _log_mentions(message: discord.Message, embeds: list[discord.Embed]) -> None:
     """メンションが「@不明なユーザー」と表示される原因を調べるためのログ。
 
-    編集のあとにDiscordが相手の情報を返したか(resolved)、相手がサーバーにいるか(member)、
+    Discordが相手の情報を返したか(resolved)、相手がサーバーにいるか(member)、
     そのチャンネルを見られるか(can_view)を、相手ごとに残す。
     """
     text = "\n".join(map(embed_text, embeds))
@@ -82,10 +82,29 @@ def _log_mentions(message: discord.Message, embeds: list[discord.Embed]) -> None
         )
 
 
+def _try_log_mentions(message: discord.Message, embeds: list[discord.Embed]) -> None:
+    try:
+        _log_mentions(message, embeds)
+    except Exception:
+        # 調査用のログなので、失敗しても投稿には影響させない。
+        logger.exception("Failed to check the mentions in message %s", message.id)
+
+
 async def send_mention_post(
-    channel: discord.abc.Messageable, embeds: list[discord.Embed]
+    channel: discord.abc.Messageable, embeds: list[discord.Embed], *, badge: bool = False
 ) -> discord.Message:
-    """通知なし(サイレント)で投稿し、メンションを名前で表示させる。"""
+    """サイレントで投稿し、メンションを名前で表示させる。
+
+    badge=True なら、編集せずに最初からメンションを許可する。編集で付けた相手の情報は、スマホの
+    アプリですぐに反映されず「@不明なユーザー」と表示される疑いがあるため。サイレントなので
+    プッシュ通知は出ないが、相手には通知のバッジが付く。
+    """
+    if badge:
+        message = await channel.send(
+            view=build_mention_view(embeds), allowed_mentions=_USER_MENTIONS, silent=True
+        )
+        _try_log_mentions(message, embeds)
+        return message
     view = build_mention_view(embeds, suffix=_INVISIBLE)
     message = await channel.send(view=view, allowed_mentions=_NO_MENTIONS, silent=True)
     try:
@@ -96,11 +115,7 @@ async def send_mention_post(
         # 投稿はできているので、失敗にはしない(一部の端末で名前がIDのままになるだけ)。
         logger.exception("Failed to resolve the mentions in message %s", message.id)
         return message
-    try:
-        _log_mentions(edited, embeds)
-    except Exception:
-        # 調査用のログなので、失敗しても投稿には影響させない。
-        logger.exception("Failed to check the mentions in message %s", message.id)
+    _try_log_mentions(edited, embeds)
     return message
 
 

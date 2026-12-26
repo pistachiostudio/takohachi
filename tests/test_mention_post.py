@@ -83,6 +83,19 @@ def test_mentions_are_logged_after_the_edit(caplog):
     ]
 
 
+def test_badge_post_allows_the_mentions_from_the_start():
+    message = MagicMock(edit=AsyncMock())
+    channel = MagicMock(send=AsyncMock(return_value=message))
+
+    assert asyncio.run(send_mention_post(channel, [EMBED], badge=True)) is message
+
+    sent = channel.send.await_args.kwargs
+    assert sent["allowed_mentions"].to_dict()["parse"] == ["users"]
+    assert sent["silent"] is True
+    assert "\u200b" not in str(sent["view"].to_components())
+    assert message.edit.await_count == 0
+
+
 def test_failure_of_the_log_does_not_affect_the_post():
     edited = MagicMock(mentions=None)
     message = MagicMock(edit=AsyncMock(return_value=edited))
