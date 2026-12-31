@@ -61,13 +61,12 @@ def has_color(message: discord.Message, color: discord.Color) -> bool:
     return any(getattr(item, "accent_color", None) == color for item in message.components)
 
 
-def _log_mentions(message: discord.Message, embeds: list[discord.Embed]) -> None:
+def _log_mentions(message: discord.Message, text: str) -> None:
     """メンションが「@不明なユーザー」と表示される原因を調べるためのログ。
 
     Discordが相手の情報を返したか(resolved)、相手がサーバーにいるか(member)、
     そのチャンネルを見られるか(can_view)を、相手ごとに残す。
     """
-    text = "\n".join(map(embed_text, embeds))
     resolved = {user.id for user in message.mentions}
     for user_id in dict.fromkeys(map(int, re.findall(r"<@!?(\d+)>", text))):
         member = message.guild.get_member(user_id) if message.guild else None
@@ -82,29 +81,34 @@ def _log_mentions(message: discord.Message, embeds: list[discord.Embed]) -> None
         )
 
 
-def _try_log_mentions(message: discord.Message, embeds: list[discord.Embed]) -> None:
+def _try_log_mentions(message: discord.Message, text: str) -> None:
     try:
-        _log_mentions(message, embeds)
+        _log_mentions(message, text)
     except Exception:
         # 調査用のログなので、失敗しても投稿には影響させない。
         logger.exception("Failed to check the mentions in message %s", message.id)
 
 
-async def send_mention_post(
-    channel: discord.abc.Messageable, embeds: list[discord.Embed], *, badge: bool = False
+async def send_plain_mention_post(
+    channel: discord.abc.Messageable, content: str, embed: discord.Embed
 ) -> discord.Message:
-    """サイレントで投稿し、メンションを名前で表示させる。
+    """メンションを普通の本文に、残りを埋め込みに入れて、サイレントで投稿する。
 
-    badge=True なら、編集せずに最初からメンションを許可する。編集で付けた相手の情報は、スマホの
-    アプリですぐに反映されず「@不明なユーザー」と表示される疑いがあるため。サイレントなので
+    Components V2 の投稿では、相手の情報が付いていても、スマホのアプリで「@不明なユーザー」と
+    表示されることがあった。普通の本文なら名前で表示されるかを確かめるために使う。
     プッシュ通知は出ないが、相手には通知のバッジが付く。
     """
-    if badge:
-        message = await channel.send(
-            view=build_mention_view(embeds), allowed_mentions=_USER_MENTIONS, silent=True
-        )
-        _try_log_mentions(message, embeds)
-        return message
+    message = await channel.send(
+        content, embed=embed, allowed_mentions=_USER_MENTIONS, silent=True
+    )
+    _try_log_mentions(message, content)
+    return message
+
+
+async def send_mention_post(
+    channel: discord.abc.Messageable, embeds: list[discord.Embed]
+) -> discord.Message:
+    """通知なし(サイレント)で投稿し、メンションを名前で表示させる。"""
     view = build_mention_view(embeds, suffix=_INVISIBLE)
     message = await channel.send(view=view, allowed_mentions=_NO_MENTIONS, silent=True)
     try:
@@ -115,7 +119,7 @@ async def send_mention_post(
         # 投稿はできているので、失敗にはしない(一部の端末で名前がIDのままになるだけ)。
         logger.exception("Failed to resolve the mentions in message %s", message.id)
         return message
-    _try_log_mentions(edited, embeds)
+    _try_log_mentions(edited, "\n".join(map(embed_text, embeds)))
     return message
 
 

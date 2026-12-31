@@ -12,7 +12,7 @@ from discord.ext import commands, tasks
 from cogs import valorant_api
 from libs.morning import MORNING_TIMES, is_message_posted_today
 from libs.utils import now_jst
-from views.mention_post import has_color, send_mention_post
+from views.mention_post import has_color, send_plain_mention_post
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ VALORANT_TOKEN = os.environ["VALORANT_TOKEN"]
 
 
 def is_rank_post(message: discord.Message) -> bool:
-    """ランクの投稿か。戦績は Components V2、誰もプレイしていない日の投稿は埋め込みで出している。"""
+    """ランクの投稿か。埋め込みの色で見分ける(以前の戦績は Components V2 で出していた)。"""
     return has_color(message, EMBED_COLOR) or any(
         embed.color == EMBED_COLOR for embed in message.embeds
     )
@@ -321,7 +321,9 @@ class RankTasks(commands.Cog):
 
             # プレイヤーごとに1投稿ずつ送信
             for player_info in player_infos:
-                await send_mention_post(channel, [build_embed(player_info)], badge=True)
+                # 1行目(メンション)は本文に、戦績は埋め込みに入れる。
+                mention, stats = player_info.split("\n", 1)
+                await send_plain_mention_post(channel, mention, build_embed(stats))
         finally:
             await http.aclose()
             conn.close()

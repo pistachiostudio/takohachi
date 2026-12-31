@@ -13,6 +13,7 @@ from views.mention_post import (
     has_title,
     respond_mention_post,
     send_mention_post,
+    send_plain_mention_post,
 )
 
 EMBED = discord.Embed(title="見出し", description="<@1>\n本文", color=discord.Color.gold())
@@ -83,16 +84,18 @@ def test_mentions_are_logged_after_the_edit(caplog):
     ]
 
 
-def test_badge_post_allows_the_mentions_from_the_start():
+def test_plain_post_puts_the_mention_in_the_content():
     message = MagicMock(edit=AsyncMock())
     channel = MagicMock(send=AsyncMock(return_value=message))
 
-    assert asyncio.run(send_mention_post(channel, [EMBED], badge=True)) is message
+    assert asyncio.run(send_plain_mention_post(channel, "<@1>", EMBED)) is message
 
+    assert channel.send.await_args.args == ("<@1>",)
     sent = channel.send.await_args.kwargs
+    assert sent["embed"] is EMBED
+    assert "view" not in sent
     assert sent["allowed_mentions"].to_dict()["parse"] == ["users"]
     assert sent["silent"] is True
-    assert "\u200b" not in str(sent["view"].to_components())
     assert message.edit.await_count == 0
 
 
